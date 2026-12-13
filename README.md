@@ -2,6 +2,8 @@
 
 A native reimplementation and preservation project for *Toyota Trafik Oyunu*, a 2006–07 Turkish traffic-education game for primary-school children.
 
+Native port maintained by [@sergen213](https://github.com/sergen213).
+
 [![ci](https://github.com/sergen213/toyota-trafik-oyunu/actions/workflows/ci.yml/badge.svg)](https://github.com/sergen213/toyota-trafik-oyunu/actions/workflows/ci.yml)
 
 ## What it is

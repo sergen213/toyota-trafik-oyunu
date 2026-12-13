@@ -1,0 +1,19 @@
+--- a/libstdc++-v3/config/io/basic_file_stdio.cc
++++ b/libstdc++-v3/config/io/basic_file_stdio.cc
+@@ -274,7 +274,7 @@
+     const char* __c_mode = fopen_mode(__mode);
+     if (__c_mode && !this->is_open())
+       {
+-	wchar_t __wc_mode[4] = { };
++	wchar_t __wc_mode[5] = { };
+ 	int __i = 0;
+ 	do
+ 	  {
+@@ -283,6 +283,7 @@
+ 	    case 'b': __wc_mode[__i] = L'b'; break;
+ 	    case 'r': __wc_mode[__i] = L'r'; break;
+ 	    case 'w': __wc_mode[__i] = L'w'; break;
++	    case 'x': __wc_mode[__i] = L'x'; break;
+ 	    case '+': __wc_mode[__i] = L'+'; break;
+ 	    default: return __ret;
+ 	    }
