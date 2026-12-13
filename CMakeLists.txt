@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.28)
-project(ToyotaTrafikOyunuNative VERSION 0.2.7 LANGUAGES C CXX)
+project(ToyotaTrafikOyunuNative VERSION 0.3.0 LANGUAGES C CXX)
 
-# C++26 is technically complete in WG21 but ISO 14882:2026 is still a DIS,
-# so the project uses C++23.
-set(CMAKE_CXX_STANDARD 23)
+if("cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
+  set(CMAKE_CXX_STANDARD 26)
+else()
+  set(CMAKE_CXX_STANDARD 23)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -23,7 +25,11 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(MPG123 REQUIRED IMPORTED_TARGET libmpg123)
 pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
-include(cmake/ODE.cmake)
+option(TTO_WITH_ODE "Include the original comparison solver" ${TTO_BUILD_TESTS})
+if(TTO_WITH_ODE)
+  include(cmake/ODE.cmake)
+endif()
+include(cmake/Jolt.cmake)
 find_package(glm CONFIG REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_path(STB_INCLUDE_DIR stb_image.h PATH_SUFFIXES stb REQUIRED)
@@ -43,6 +49,8 @@ add_library(tto_core STATIC
   src/formats/dfm.cpp
   src/data/validate.cpp
   src/game/vehicle.cpp
+  src/game/jolt_world.cpp
+  src/game/jolt_car.cpp
   src/data/import.cpp
   src/game/traffic.cpp
   src/game/world.cpp
@@ -51,7 +59,12 @@ add_library(tto_core STATIC
 )
 target_include_directories(tto_core PUBLIC src)
 find_package(LibArchive REQUIRED)
-target_link_libraries(tto_core PUBLIC tto_ode glm::glm nlohmann_json::nlohmann_json LibArchive::LibArchive)
+target_link_libraries(tto_core PRIVATE Jolt::Jolt PUBLIC glm::glm nlohmann_json::nlohmann_json LibArchive::LibArchive)
+if(TTO_WITH_ODE)
+  target_sources(tto_core PRIVATE src/game/ode.cpp)
+  target_compile_definitions(tto_core PUBLIC TTO_WITH_ODE)
+  target_link_libraries(tto_core PRIVATE tto_ode)
+endif()
 target_compile_definitions(tto_core PUBLIC GLM_ENABLE_EXPERIMENTAL)
 
 option(TTO_BUILD_GAME "Build the game executable" ON)
@@ -59,6 +72,8 @@ if(TTO_BUILD_GAME)
 add_executable(toyota-trafik
   src/main.cpp
   src/app/app.cpp
+  src/app/selftest.cpp
+  src/app/diagnostics.cpp
   src/app/scene.cpp
   src/app/menu.cpp
   src/app/game.cpp
@@ -165,6 +180,7 @@ if(TTO_BUILD_TESTS)
   enable_testing()
   find_package(GTest REQUIRED)
   add_executable(tto_tests
+    src/app/exe_strings.cpp
     tests/test_vdd.cpp
     tests/test_sorubank.cpp
     tests/test_userdata.cpp
@@ -172,18 +188,35 @@ if(TTO_BUILD_TESTS)
     tests/test_smd.cpp
     tests/test_rules.cpp
     tests/test_vehicle.cpp
+    tests/test_jolt_world.cpp
+    tests/test_clock.cpp
     tests/test_realdata.cpp
     tests/test_dfm.cpp
     tests/test_world.cpp
     tests/test_import.cpp
   )
-  target_link_libraries(tto_tests PRIVATE tto_core GTest::gtest_main)
+  target_link_libraries(tto_tests PRIVATE tto_core GTest::gtest_main Jolt::Jolt)
+  add_executable(tto_drive_bench tests/drive_bench.cpp)
+  target_link_libraries(tto_drive_bench PRIVATE tto_core)
+  target_compile_definitions(tto_drive_bench PRIVATE TTO_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   target_compile_definitions(tto_tests PRIVATE TTO_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   include(GoogleTest)
   gtest_discover_tests(tto_tests)
 endif()
 
 if(TTO_BUILD_TESTS AND TTO_BUILD_GAME)
+  set(physics_backends jolt)
+  if(TTO_WITH_ODE)
+    list(APPEND physics_backends ode)
+  endif()
+  foreach(backend IN LISTS physics_backends)
+    foreach(renderer gl vulkan)
+      set(name runtime_${backend}_${renderer})
+      add_test(NAME ${name} COMMAND ${CMAKE_SOURCE_DIR}/tests/run_selftest.sh
+        $<TARGET_FILE:toyota-trafik> ${CMAKE_BINARY_DIR}/selftest/${name} --physics=${backend} --renderer ${renderer})
+      set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RUN_SERIAL TRUE)
+    endforeach()
+  endforeach()
   foreach(s talim_playthrough talim_pass playlist_editor map1 map2 map3 map4 map5 wheels)
     add_test(NAME playthrough_${s}
       COMMAND ${CMAKE_SOURCE_DIR}/tests/run_playthrough.sh $<TARGET_FILE:toyota-trafik>
@@ -194,7 +227,7 @@ if(TTO_BUILD_TESTS AND TTO_BUILD_GAME)
   add_test(NAME playthrough_map3_gl COMMAND ${CMAKE_SOURCE_DIR}/tests/run_playthrough.sh $<TARGET_FILE:toyota-trafik>
            ${CMAKE_SOURCE_DIR}/tests/scripts/map3.txt ${CMAKE_BINARY_DIR}/playthrough/map3_gl --renderer gl)
   add_test(NAME playthrough_talim_fsr_framegen COMMAND ${CMAKE_SOURCE_DIR}/tests/run_playthrough.sh $<TARGET_FILE:toyota-trafik>
-           ${CMAKE_SOURCE_DIR}/tests/scripts/talim_playthrough.txt ${CMAKE_BINARY_DIR}/playthrough/talim_fsr --fsr balanced --framegen)
+           ${CMAKE_SOURCE_DIR}/tests/scripts/talim_playthrough.txt ${CMAKE_BINARY_DIR}/playthrough/talim_fsr --renderer vulkan --fsr balanced --framegen)
   set_tests_properties(playthrough_map3_gl playthrough_talim_fsr_framegen PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 endif()
 if(TTO_BUILD_GAME)

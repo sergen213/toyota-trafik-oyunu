@@ -35,16 +35,15 @@ struct Profile {
     void set_key(std::string_view k);
 };
 
-std::vector<Profile> parse_profiles(std::span<const std::uint8_t> data);  // throws on bad size
+std::vector<Profile> parse_profiles(std::span<const std::uint8_t> data);  // throws on bad size or record id
 std::vector<std::uint8_t> serialize_profiles(const std::vector<Profile>& ps);
 
 // "anahtar" key: IntToHex(T,4) + IntToHex((digitsum(T)*7+17) mod 16, 1).
 std::string score_key(int total);
 
 // Save rule from 0x534760: a new profile (id -1) is appended with id = count+1;
-// an existing one replaces its record, and its key is replaced by `currentKey`
-// when empty or when the stored key's 4-hex total is lower than `sessionTotal`.
-void save_profile(std::vector<Profile>& all, Profile& p, const std::string& currentKey, int sessionTotal);
+// existing records keep the key of their best session, independently of the live score.
+void save_profile(std::vector<Profile>& all, Profile& p, int sessionTotal);
 
 Profile new_profile(std::string_view name, std::string_view surname, int age, std::string_view city);
 

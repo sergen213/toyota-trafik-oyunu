@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,7 +16,7 @@ namespace tto {
 class ExeStrings {
 public:
     explicit ExeStrings(const std::filesystem::path& exe);
-    bool valid() const { return valid_; }
+    bool valid() const { return !secs_.empty(); }
     // Delphi AnsiString literal (int32 length at va-4), returned as UTF-8.
     std::optional<std::string> ansi(std::uint32_t va) const;
     // Ansi string or `fallback` when unavailable.
@@ -26,14 +27,13 @@ public:
     std::string pchar_or(std::uint32_t va, std::string_view fallback) const;
 
 private:
-    std::optional<std::size_t> offset(std::uint32_t va) const;
+    std::span<const std::uint8_t> section_tail(std::uint32_t va) const;
     std::vector<std::uint8_t> d_;
     struct Sec {
-        std::uint32_t va, vsize, raw, rsize;
+        std::uint32_t va, raw, rsize;
     };
     std::vector<Sec> secs_;
     std::uint32_t base_ = 0;
-    bool valid_ = false;
 };
 
 namespace exe_va {

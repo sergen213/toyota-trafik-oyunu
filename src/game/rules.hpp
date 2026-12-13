@@ -56,7 +56,7 @@ public:
         carHit = 0, pedHit = 0, wrongWay = 0, schoolBus = 0, tailgate = 0, signRight = 0, signWrong = 0;
     int violRight[4] = {}, violWrong[4] = {};  // index 1..3 = vehicle codes
 
-    static constexpr double kMessageSeconds = 3.0;  // HUD lifetime: not recovered, chosen
+    static constexpr double kMessageSeconds = 2.0;  // 0x508278 stores 0x40000000 at +0xb8
 
 private:
     void push(std::string text, double now);

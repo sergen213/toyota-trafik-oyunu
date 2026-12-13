@@ -10,7 +10,7 @@ The original game was commissioned by ToyotaSA and developed by Martı Animasyon
 
 This repository contains:
 
-- **A native reimplementation** (`toyota-trafik`, C++23, SDL3, Vulkan 1.3 or OpenGL 3.3, ODE physics). It reads your own copy of the game: meshes, textures, menu layout and glyphs from the executable's form resources, the question bank, `HG.vdd`, speech and music. The map layouts were recovered from the executable's map builders ([data/maps.json](data/maps.json)).
+- **A native reimplementation** (`toyota-trafik`, C++26/23, SDL3, Vulkan 1.3 or OpenGL 3.3, Jolt and ODE physics). It reads your own copy of the game: meshes, textures, menu layout and glyphs from the executable's form resources, the question bank, `HG.vdd`, speech and music. The map layouts were recovered from the executable's map builders ([data/maps.json](data/maps.json)).
 - **A recovery setup for the original**: `scripts/wine_recover.sh` builds a reversible Wine setup. It re-encodes a copy of the intro clip and runs the game with a Turkish code page in a virtual desktop.
 - Reverse-engineering notes ([docs/re/](docs/re/)), format documentation, tools and tests.
 
@@ -76,6 +76,15 @@ Not in the original:
 - FSR 3.1.4 frame generation (off; `--framegen`, F8).
 
 `--renderer gl` forces the OpenGL fallback.
+
+Jolt is the default. The comparison build also accepts `--physics=ode`. See [driving and campaign parity](docs/PARITY.md)
+for current limitations. Use `--physics-hz 60|120|240` with Jolt.
+`--fps 0` uncaps real-time rendering; `--fps 144` limits it to 144 native frames/s. `--fixed-step` is for tests only.
+Choose `--graphics classic|enhanced|rt|ultra`. Ray tracing and frame generation require capable Vulkan hardware.
+
+Left Shift applies the handbrake. Remap gameplay keys with `--bind W=Up --bind S=Down`.
+For steering wheels, use `j` and select zero-based axes with `--steering-axis 0 --throttle-axis 1 --brake-axis 2`.
+`--dead-zone 0.05 --sensitivity 1.2` adjusts steering. `--rumble` requests impact vibration, not steering rack torque.
 
 ## Build from source
 

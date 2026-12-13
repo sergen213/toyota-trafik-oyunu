@@ -53,11 +53,31 @@ float relief_depth(const std::string& tex) {
 }
 }  // namespace
 
-GpuMesh Renderer::upload(const Mesh& m, const glm::mat4& bake, const TextureResolver& res) { return upload_frames({m}, bake, res); }
+bool Renderer::visible(const GpuMesh& mesh, const glm::mat4& model) const {
+    // Reject only if the whole local box is outside one clip plane. Allow for temporal jitter.
+    const glm::mat4 rows = glm::transpose(vp_ * model);
+    const glm::vec3 centre = (mesh.bmin + mesh.bmax) * 0.5f;
+    const glm::vec3 radius = (mesh.bmax - mesh.bmin) * 0.5f;
+    for (int axis = 0; axis < 3; ++axis) {
+        for (float s : {-1.0f, 1.0f}) {
+            const glm::vec4 plane = rows[3] * (axis == 2 ? 1.0f : 1.02f) + s * rows[axis];
+            if (glm::dot(glm::vec3(plane), centre) + plane.w + glm::dot(glm::abs(glm::vec3(plane)), radius) < -0.001f)
+                return false;
+        }
+    }
+    return true;
+}
 
-GpuMesh Renderer::upload_frames(const std::vector<Mesh>& frames, const glm::mat4& bake, const TextureResolver& res) {
+GpuMesh Renderer::upload(const Mesh& m, const glm::mat4& bake, const TextureResolver& res) { return upload_frames({&m, 1}, bake, res); }
+
+GpuMesh Renderer::upload_frames(std::span<const Mesh> frames, const glm::mat4& bake, const TextureResolver& res) {
     GpuMesh g;
     std::vector<float> v;
+    std::size_t vertices = 0;
+    if (!frames.empty())
+        for (const auto& o : frames.front().objects)
+            for (const auto& grp : o.groups) vertices += grp.indices.size();
+    v.reserve(vertices * frames.size() * 8);
     const glm::mat3 nb = glm::inverseTranspose(glm::mat3(bake));
     bool first = true;
     for (std::size_t f = 0; f < frames.size(); ++f) {
@@ -67,15 +87,21 @@ GpuMesh Renderer::upload_frames(const std::vector<Mesh>& frames, const glm::mat4
             for (const auto& grp : o.groups) {
                 GpuMesh::Draw d;
                 d.first = static_cast<std::uint32_t>(v.size() / 8 - frameStart);
-                if (grp.material >= 0) {
+                if (f == 0 && grp.material >= 0) {
                     const auto& mat = m.materials[static_cast<std::size_t>(grp.material)];
                     d.color = {mat.diffuse[0], mat.diffuse[1], mat.diffuse[2]};
                     d.alpha = 1.0f - mat.transparency;
                     d.texName = lower(mat.texture);
                     d.water = d.texName == "deniz.jpg";
+                    d.lamp = d.texName.starts_with("lamba_kirmizi") || d.texName.starts_with("lamba_beyaz") || d.texName.starts_with("lamba_sari");
                     if (d.texName == "null.bmp") {
                         d.tintable = true;
-                    } else if (!mat.texture.empty() && f == 0) {
+                        d.finish = GpuMesh::Draw::Paint;
+                    } else if (!mat.texture.empty()) {
+                        if (d.texName == "cam.jpg" || d.texName == "01_cam.jpg") d.finish = GpuMesh::Draw::Glass;
+                        if (d.texName == "toyota_logo.jpg" || (d.texName.size() == 6 && d.texName[0] == 'm' &&
+                            d.texName[1] >= '1' && d.texName[1] <= '6' && d.texName.ends_with(".jpg")))
+                            d.finish = GpuMesh::Draw::Alloy;
                         if (auto p = res(mat.texture)) {
                             d.tex = texture(*p);
                             d.color = glm::vec3(1.0f);  // GLScene modulates texture with white

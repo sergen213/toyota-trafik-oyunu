@@ -30,7 +30,8 @@ public:
     void flush_cache();
 
 private:
-    struct Entry { Texture tex; };
+    struct Entry { Texture tex; std::uint64_t used; };
+    std::uint64_t use_ = 0;
     TTF_Font* font(Font f);
     const Texture* get(const std::string& s, Font f);
     Renderer* r_ = nullptr;

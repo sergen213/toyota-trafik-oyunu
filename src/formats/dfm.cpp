@@ -39,6 +39,39 @@ struct Reader {
     std::string sstr() { return raw(u8()); }
 };
 
+std::string wide_string(Reader& r) {
+    const auto units = static_cast<std::size_t>(r.le(4));
+    if (units > (r.d.size() - r.p) / 2) throw std::runtime_error("DFM: truncated WideString");
+    std::string s;
+    s.reserve(units);
+    for (std::size_t i = 0; i < units; ++i) {
+        auto c = static_cast<char32_t>(r.le(2));
+        if (c >= 0xd800 && c <= 0xdfff) {
+            if (c >= 0xdc00 || ++i == units) throw std::runtime_error("DFM: unpaired UTF-16 surrogate");
+            const auto low = static_cast<char32_t>(r.le(2));
+            if (low < 0xdc00 || low > 0xdfff) throw std::runtime_error("DFM: unpaired UTF-16 surrogate");
+            c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+        }
+        if (c < 0x80) {
+            s += static_cast<char>(c);
+            continue;
+        }
+        if (c < 0x800) {
+            s += static_cast<char>(0xc0 | (c >> 6));
+        } else {
+            if (c < 0x10000) {
+                s += static_cast<char>(0xe0 | (c >> 12));
+            } else {
+                s += static_cast<char>(0xf0 | (c >> 18));
+                s += static_cast<char>(0x80 | ((c >> 12) & 63));
+            }
+            s += static_cast<char>(0x80 | ((c >> 6) & 63));
+        }
+        s += static_cast<char>(0x80 | (c & 63));
+    }
+    return s;
+}
+
 void props(Reader& r, std::map<std::string, DfmValue>* out, int depth);
 
 DfmValue value(Reader& r, int depth) {
@@ -70,15 +103,7 @@ DfmValue value(Reader& r, int depth) {
         case vaTrue: return {std::int64_t{1}};
         case vaLString: return {cp1254_to_utf8(r.raw(static_cast<std::size_t>(r.le(4))))};
         case vaUTF8String: return {r.raw(static_cast<std::size_t>(r.le(4)))};
-        case vaWString: {
-            const auto n = static_cast<std::size_t>(r.le(4));
-            std::string s;
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto c = static_cast<std::uint16_t>(r.le(2));
-                s += c < 0x80 ? static_cast<char>(c) : '?';  // shortcut: BMP-only, unused by this game
-            }
-            return {s};
-        }
+        case vaWString: return {wide_string(r)};
         case vaBinary: {
             const auto n = static_cast<std::size_t>(r.le(4));
             r.need(n);

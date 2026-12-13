@@ -1,5 +1,6 @@
 #include "data/userdata.hpp"
 
+#include <charconv>
 #include <cstring>
 #include <format>
 #include <stdexcept>
@@ -49,8 +50,11 @@ std::vector<Profile> parse_profiles(std::span<const std::uint8_t> d) {
     if (d.size() % Profile::kSize)
         throw std::runtime_error("UserData.dat: size " + std::to_string(d.size()) + " is not a multiple of 271");
     std::vector<Profile> out(d.size() / Profile::kSize);
-    for (std::size_t i = 0; i < out.size(); ++i)
+    for (std::size_t i = 0; i < out.size(); ++i) {
         std::memcpy(out[i].raw.data(), d.data() + i * Profile::kSize, Profile::kSize);
+        if (out[i].id() != static_cast<int>(i + 1))
+            throw std::runtime_error("UserData.dat: invalid driver id at record " + std::to_string(i + 1));
+    }
     return out;
 }
 
@@ -63,31 +67,28 @@ std::vector<std::uint8_t> serialize_profiles(const std::vector<Profile>& ps) {
 
 std::string score_key(int total) {
     int digits = 0;
-    for (int t = total < 0 ? -total : total; t; t /= 10) digits += t % 10;
+    for (int t = total; t > 0; t /= 10) digits += t % 10;
     const int check = (digits * 7 + 17) % 16;
-    return std::format("{:04X}{:X}", static_cast<unsigned>(total) & 0xFFFF, check);
+    return std::format("{:04X}{:X}", static_cast<unsigned>(total), check);
 }
 
-void save_profile(std::vector<Profile>& all, Profile& p, const std::string& currentKey, int sessionTotal) {
-    if (p.name().empty()) return;
+void save_profile(std::vector<Profile>& all, Profile& p, int sessionTotal) {
+    if (!p.raw[0x04]) return;
     if (p.id() == -1) {
         p.set_id(static_cast<int>(all.size()) + 1);
         all.push_back(p);  // the original writes new records without a key
         return;
     }
+    if (p.id() < 1 || static_cast<std::size_t>(p.id()) > all.size())
+        throw std::runtime_error("UserData.dat: invalid driver id " + std::to_string(p.id()));
     const std::string k = p.key();
     int stored = -1;
     if (k.size() >= 4) {
-        try {
-            stored = std::stoi(k.substr(0, 4), nullptr, 16);
-        } catch (...) {
-            stored = -1;
-        }
+        const auto end = k.data() + 4;
+        if (std::from_chars(k.data(), end, stored, 16).ptr != end) stored = -1;
     }
-    if (k.empty() || stored < sessionTotal) p.set_key(currentKey);
-    const auto idx = static_cast<std::size_t>(p.id() - 1);
-    if (idx >= all.size()) all.resize(idx + 1);
-    all[idx] = p;
+    if (stored < sessionTotal) p.set_key(score_key(sessionTotal));
+    all[static_cast<std::size_t>(p.id() - 1)] = p;
 }
 
 Profile new_profile(std::string_view name, std::string_view surname, int age, std::string_view city) {

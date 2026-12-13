@@ -2,9 +2,8 @@
 // Layout: positions measured from the original running under Wine at 1024x768
 // (work/runs/recover_verified) and the TGirisForm DFM in the user's executable;
 // glyphs, captions and pictures are read from the user's game files at runtime.
-#include <GL/glew.h>
-
 #include <algorithm>
+#include <cstdio>
 #include <format>
 
 #include "app/app.hpp"
@@ -90,6 +89,9 @@ const Texture* App::glyph(const std::string& obj, int index, int count) {
 }
 
 void App::menu_load() {
+    // 0x4e7a50 lowercases both keys: Kurulum2 ships "demo=true".
+    demo_ = to_lower_ascii(cfg_.text("Demo")) == "true" || cfg_.number("Demo").value_or(0) != 0;
+    selected_ = profiles_.empty() ? -1 : 0;
     formMsg_ = exe_->ansi_or(0x517a70, "Lütfen formu doldurun...");
     screen_ = Screen::Title;
 }
@@ -181,18 +183,12 @@ std::optional<glm::vec4> App::quiz_line_rect(int line) const {
 }
 
 void App::start_quiz() {
+    if (movie_.active) stop_movie();
     quiz_.emplace(bank_, needCorrect_, static_cast<std::uint32_t>(rng_()));
-    quizFailedShown_ = false;
 }
 
 void App::quiz_click(int line) {
-    if (!quiz_ || !profile_) return;
-    if (quiz_->state() == LicenceQuiz::State::Failed) {
-        quiz_->restart_round();  // original quirk: the next click starts a new round
-        quizFailedShown_ = false;
-        return;
-    }
-    if (quiz_->state() != LicenceQuiz::State::Asking) return;
+    if (!quiz_ || !profile_ || quiz_->state() != LicenceQuiz::State::Asking) return;
     profile_->set_score(profile_->score() + quiz_->answer(line));
     if (quiz_->state() == LicenceQuiz::State::Passed) {
         licenceThisRun_ = true;
@@ -200,7 +196,9 @@ void App::quiz_click(int line) {
         log_info("licence quiz passed ({} correct)", quiz_->correct());
         start_movie("Video\\cancan.avi", true);  // plays in paVid (0x515e60 tail); Indeo 4.1 via FFmpeg
     } else if (quiz_->state() == LicenceQuiz::State::Failed) {
+        licenceThisRun_ = false;
         profile_->set_score(0);
+        quiz_->restart_round();  // keep the last question; the first click after OK must count
         message_box(exe_->pchar_or(0x517380, "Oyuna baslamak icin gerekli sürücü belgesini alamadiniz. Lutfen tekrar deneyin."),
                     exe_->pchar_or(0x517378, "Uyari"));
     }
@@ -213,25 +211,26 @@ void App::try_start_map(int map) {
                     exe_->pchar_or(0x517f20, "Uyarı"));
         return;
     }
-    music_.reset();
     save_profile();
     start_map(map);
 }
 
 void App::save_profile() {
     if (!profile_) return;
-    tto::save_profile(profiles_, *profile_, profile_->key(), session_total());
     try {
+        if (sim_) profile_->set_score(sim_->rules().score());
+        tto::save_profile(profiles_, *profile_, session_total());
         const auto bytes = serialize_profiles(profiles_);
         const auto tmp = userDataPath_.string() + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "wb");
         if (!f) throw std::runtime_error("cannot write " + tmp);
         const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-        std::fclose(f);
-        if (!ok) throw std::runtime_error("short write " + tmp);
+        if (std::fclose(f) != 0 || !ok) throw std::runtime_error("short write " + tmp);
         std::filesystem::rename(tmp, userDataPath_);  // atomic replace: no half-written profiles
     } catch (const std::exception& e) {
         log_error("saving profiles: {}", e.what());
+        if (sim_) sim_->rules().notice("Sürücü bilgileri kaydedilemedi.", sim_->wall());
+        else message_box("Sürücü bilgileri kaydedilemedi.", "Hata");
     }
 }
 
@@ -239,13 +238,21 @@ void App::save_profile() {
 
 void App::menu_wheel(float dy) {
     if (screen_ == Screen::Help) helpScroll_ = std::clamp(helpScroll_ - dy * 60, 0.0f, 1760.0f);
+    if (screen_ == Screen::DriverList && dy != 0) {
+        const int bottom = std::max(0, static_cast<int>(profiles_.size()) - 7);
+        driverTop_ = std::clamp(driverTop_ + (dy > 0 ? -1 : 1), 0, bottom);
+    }
     if (screen_ == Screen::Playlist) playlist_wheel(dy);
 }
 
 void App::menu_text(const char* t) {
     if (screen_ != Screen::NewDriver || formFocus_ > 2) return;
     std::string& s = form_[formFocus_];
-    if (cp_count(s) < 50) s += t;
+    std::size_t count = cp_count(s);
+    while (*t) {
+        if ((static_cast<unsigned char>(*t) & 0xC0) != 0x80 && count++ >= 50) break;
+        s += *t++;
+    }
 }
 
 void App::menu_key(SDL_Keycode k) {
@@ -265,6 +272,7 @@ void App::menu_key(SDL_Keycode k) {
         case Screen::DriverList:
             if (k == SDLK_DOWN && selected_ + 1 < static_cast<int>(profiles_.size())) ++selected_;
             if (k == SDLK_UP && selected_ > 0) --selected_;
+            if (selected_ >= 0) driverTop_ = std::clamp(driverTop_, selected_ - 6, selected_);
             if (k == SDLK_RETURN) menu_click(kPanel2 + glm::vec2(190, 236), false);
             break;
         case Screen::NewDriver:
@@ -279,6 +287,7 @@ void App::menu_key(SDL_Keycode k) {
             break;
         case Screen::Main:
         case Screen::MapSelect:
+            if (demo_ && k == SDLK_P && (SDL_GetModState() & SDL_KMOD_CTRL)) licenceThisRun_ = true;
             if (k == SDLK_ESCAPE) goto_screen(Screen::Main);
             break;
         default: break;
@@ -306,16 +315,15 @@ void App::menu_click(glm::vec2 p, bool) {
             }
             break;
         case Screen::Help:
-            if (inside(p, 470, 647, 65, 65)) {  // DEVAM (SpeedButton7)
-                introTime_ = 0;
-                goto_screen(profile_ ? Screen::Main : Screen::DriverList);
-                if (profile_) play_music("sesler\\trafik_ses2.mp3");
+            if (introTime_ < 0 && inside(p, 470, 647, 65, 65)) {  // DEVAM (SpeedButton7)
+                introTime_ = clock_;
+                introTick_ = 0;
             }
             break;
         case Screen::DriverList: {
             const glm::vec2 o = kPanel2;
-            if (inside(p, o.x + 8, o.y + 24, 273, 153)) {
-                const int i = static_cast<int>((p.y - o.y - 24) / 20);
+            if (inside(p, o.x + 8, o.y + 24, 273, 140)) {
+                const int i = driverTop_ + static_cast<int>((p.y - o.y - 24) / 20);
                 if (i < static_cast<int>(profiles_.size())) selected_ = i;
             } else if (const DfmObject* b = giris_.find("RxSpeedButton1"); b && hit_button(*b, o, p)) {
                 form_[0].clear();
@@ -351,7 +359,8 @@ void App::menu_click(glm::vec2 p, bool) {
                 if (ok) {
                     profile_ = new_profile(form_[0], form_[1], formAge_, form_[2]);
                     save_profile();  // assigns id = count+1
-                    profile_ = profiles_.back();
+                    selected_ = profile_->id() - 1;
+                    driverTop_ = std::max(0, selected_ - 6);
                     needCorrect_ = 8;
                     goto_screen(Screen::Main);
                 }
@@ -361,7 +370,7 @@ void App::menu_click(glm::vec2 p, bool) {
         case Screen::MapSelect: {
             for (int m = 1; m <= 4; ++m) {
                 const DfmObject* b = giris_.find("btHarita" + std::to_string(m));
-                const bool en = m == 1 || (profile_ && profile_->unlocked() >= m);
+                const bool en = demo_ || m == 1 || (profile_ && profile_->unlocked() >= m);
                 if (b && en && hit_button(*b, kMapSel, p)) {
                     try_start_map(m);
                     return;
@@ -392,13 +401,14 @@ void App::menu_click(glm::vec2 p, bool) {
                 quiz_.reset();
                 profile_.reset();
                 licenceThisRun_ = false;
+                std::fill(std::begin(perMap_), std::end(perMap_), 0);
                 music_.reset();
+                if (movie_.active) stop_movie();
+                introTime_ = -1;
+                introTick_ = 0;
+                helpScroll_ = 0;
                 goto_screen(Screen::Title);
             } else if (screen_ == Screen::Main && quiz_) {
-                if (quiz_->state() == LicenceQuiz::State::Failed && quizFailedShown_) {
-                    quiz_click(0);
-                    break;
-                }
                 for (int i = 0; i < 3; ++i)
                     if (auto r = quiz_line_rect(i); r && inside(p, r->x, r->y, r->z, r->w)) {
                         quiz_click(i);  // one answer per click: the next question's layout differs
@@ -417,28 +427,55 @@ void App::menu_draw() {
     using F = TextRenderer::Font;
     r_->begin_frame(vw_, vh_, {1, 1, 1});
     r_->begin_2d(1024, 768);
+    // Timer1 (0x515e60): drawing twice at the same time must not move the cars or restart music.
+    const int tick = introTime_ < 0 || screen_ == Screen::Loading ? introTick_ : static_cast<int>((clock_ - introTime_) / 0.015);
+    if (screen_ == Screen::Help && tick >= 70) {
+        play_music("sesler\\trafik_ses2.mp3");
+        goto_screen(profile_ ? Screen::Main : Screen::DriverList);
+    }
     const bool high = screen_ == Screen::Main || screen_ == Screen::MapSelect;
     const float hy = high ? -210.0f : -35.0f;
-    // Intro animation (Timer1 0x515e60, 15 ms ticks): red -> yellow (tick 20) -> green (tick 50).
-    if (introTime_ >= 0) introTime_ += 1.0 / 60.0;
-    const double tick = introTime_ < 0 ? 0 : introTime_ / 0.015;
     const char* lamp = tick >= 50 ? "maps\\lambayesil.bmp" : tick >= 20 ? "maps\\lambasari.bmp" : "maps\\lambakirmizi.bmp";
-    if (introTime_ >= 0 && tick >= 70 && !music_ && profile_) play_music("sesler\\trafik_ses2.mp3");
     if (const Texture* t = image("maps\\sehir01C.jpg")) r_->quad(92, hy, 840, 500, t);
     if (const Texture* t = image(lamp, true)) r_->quad(488, hy + 39, 71, 188, t);
-    // Decorative cars (araba01..12.bmp) scroll along the street from tick 90.
-    if (tick >= 90) {
-        if (clock_ >= nextDeco_) {
-            deco_.push_back({std::uniform_int_distribution<int>(1, 12)(rng_), -200});
-            nextDeco_ = clock_ + std::uniform_real_distribution<double>(0.6, 1.6)(rng_);
+    // 0x515929: twelve cars in each direction; the second set is mirrored.
+    if (tick > 90 && screen_ != Screen::Loading) {
+        const auto speed = [&] { return std::uniform_int_distribution<int>(5, 14)(rng_); };
+        const auto rightEdge = [&] { return static_cast<float>(std::uniform_int_distribution<int>(840, 1339)(rng_)); };
+        if (deco_.empty()) {
+            deco_.resize(25);
+            for (std::size_t i = 0; i < 12; ++i) {
+                const float x = static_cast<float>(std::uniform_int_distribution<int>(-200, -101)(rng_));
+                const int imageIndex = static_cast<int>(i) + 1;
+                deco_[i] = {imageIndex, rightEdge(), -speed()};
+                deco_[i + 12] = {imageIndex, x, speed()};
+            }
+            deco_.back() = deco_[std::uniform_int_distribution<std::size_t>(0, 23)(rng_)];
         }
-        for (auto& d : deco_) {
-            d.x += 2.5f;
+        for (int step = std::max(90, introTick_); step < tick; ++step) {
+            for (auto& d : deco_) {
+                const bool inQuiz = &d == &deco_.back();
+                d.x += static_cast<float>(d.dx);
+                if (d.dx < 0 ? d.x >= -200 : d.x <= (inQuiz ? 698 : 1040)) continue;
+                if (inQuiz) d = deco_[std::uniform_int_distribution<std::size_t>(0, 23)(rng_)];
+                if (d.dx < 0) {
+                    d.x = rightEdge();
+                    d.dx = -speed();
+                } else {
+                    d.x = static_cast<float>(std::uniform_int_distribution<int>(-500, -301)(rng_));
+                    d.dx = speed();
+                }
+            }
+        }
+        for (std::size_t i = 0; i < 24; ++i) {
+            const auto& d = deco_[i];
+            if (d.x < -200 || d.x > 840) continue;
             if (const Texture* t = image(std::format("maps\\araba{:02}.bmp", d.img), true))
-                r_->quad(92 + d.x, hy + 494 - static_cast<float>(t->h), static_cast<float>(t->w), static_cast<float>(t->h), t);
+                r_->quad(92 + d.x, hy + 490 - static_cast<float>(t->h), static_cast<float>(t->w), static_cast<float>(t->h), t,
+                         glm::vec4(1), d.dx > 0 ? glm::vec4(1, 0, 0, 1) : glm::vec4(0, 0, 1, 1));
         }
-        std::erase_if(deco_, [](const DecoCar& d) { return d.x > 860; });
     }
+    introTick_ = tick;
     r_->quad(0, 0, 92, 768, nullptr, glm::vec4(1));  // street ends at the picture edges
     r_->quad(932, 0, 92, 768, nullptr, glm::vec4(1));
 
@@ -449,14 +486,12 @@ void App::menu_draw() {
             break;
         }
         case Screen::Help: {
+            if (introTime_ >= 0) break;
             r_->quad(kHelp.x, kHelp.y, 897, 681, nullptr, glm::vec4(kPanel, 1));
             r_->quad(kHelpView.x, kHelpView.y, kHelpView.z, kHelpView.w, nullptr, glm::vec4(kPanel, 1));
             // ScrollBox1 children with their DFM positions; texts from the executable.
             const glm::vec2 o{kHelpView.x, kHelpView.y - helpScroll_};
-            glEnable(GL_SCISSOR_TEST);
-            const float sx = static_cast<float>(vw_) / 1024.0f, sy = static_cast<float>(vh_) / 768.0f;
-            glScissor(vx_ + static_cast<int>(kHelpView.x * sx), vy_ + static_cast<int>((768 - kHelpView.y - kHelpView.w) * sy),
-                      static_cast<int>(kHelpView.z * sx), static_cast<int>(kHelpView.w * sy));
+            r_->set_clip(static_cast<int>(kHelpView.x), static_cast<int>(kHelpView.y), static_cast<int>(kHelpView.z), static_cast<int>(kHelpView.w));
             static const std::pair<const char*, const char*> kImgs[] = {{"imGiris", "maps\\giris.jpg"}, {"imTrafik", "maps\\levha_puan.jpg"},
                 {"imIsik", "maps\\ihlal_isik.jpg"}, {"imCop", "maps\\ihlal_cop.JPG"}, {"imPark", "maps\\ihlal_park.jpg"}, {"imYaya", "maps\\ihlal_yaya.jpg"}};
             for (auto [n, f] : kImgs)
@@ -485,7 +520,7 @@ void App::menu_draw() {
                         y += lh;
                     }
                 }
-            glDisable(GL_SCISSOR_TEST);
+            r_->reset_clip();
             if (const Texture* t = glyph("SpeedButton7")) r_->quad(470, 647, 65, 65, t);
             break;
         }
@@ -497,8 +532,10 @@ void App::menu_draw() {
             if (screen_ == Screen::DriverList) {
                 draw_bar(o.x + 8, o.y + 8, 273, 17, exe_->ansi_or(0x517ad8, "Sürücü Listesi"), kPanel, {1, 1, 1}, F::UiBold);
                 r_->quad(o.x + 8, o.y + 24, 273, 153, nullptr, glm::vec4(kListBg, 1));
-                for (std::size_t i = 0; i < profiles_.size() && i < 7; ++i) {
-                    const float y = o.y + 24 + 20 * static_cast<float>(i);
+                for (int row = 0; row < 7; ++row) {
+                    const auto i = static_cast<std::size_t>(driverTop_ + row);
+                    if (i >= profiles_.size()) break;
+                    const float y = o.y + 24 + 20 * static_cast<float>(row);
                     const bool sel = static_cast<int>(i) == selected_;
                     if (sel) r_->quad(o.x + 8, y, 273, 20, nullptr, {0, 0, 0.5f, 1});
                     text_.draw(profiles_[i].name() + " " + profiles_[i].surname(), o.x + 11, y + 1, F::Hud, sel ? glm::vec4(1) : glm::vec4(0, 0, 0, 1));
@@ -542,6 +579,15 @@ void App::menu_draw() {
                     if (const Texture* t = image("maps\\direksiyon_k.bmp", true)) r_->quad(o.x + 48 - 48 + 50.0f * static_cast<float>(i + 1), o.y + 104, 50, 50, t);
             const glm::vec2 img = o + glm::vec2(49, 169);
             if (const Texture* t = image("maps\\zemin02_k.jpg")) r_->quad(img.x, img.y, 598, 298, t);
+            if (tick > 90 && !movie_.active) {
+                const auto& d = deco_.back();  // 0x553444: an independent car on Image4
+                if (const Texture* t = image(std::format("maps\\araba{:02}.bmp", d.img), true)) {
+                    r_->set_clip(static_cast<int>(img.x), static_cast<int>(img.y), 598, 298);
+                    r_->quad(img.x + d.x, img.y + 268 - static_cast<float>(t->h), static_cast<float>(t->w), static_cast<float>(t->h), t,
+                             glm::vec4(1), d.dx > 0 ? glm::vec4(1, 0, 0, 1) : glm::vec4(0, 0, 1, 1));
+                    r_->reset_clip();
+                }
+            }
             if (quiz_ && quiz_->state() != LicenceQuiz::State::Passed) {
                 for (const auto& l : quiz_layout(quiz_->current())) {
                     const auto rc = l.answer >= 0 ? quiz_line_rect(l.answer) : std::nullopt;
@@ -550,7 +596,6 @@ void App::menu_draw() {
                     text_.draw(l.text, img.x + 299, img.y + l.y + 2, F::Medium, {0.5f, 0.5f, 0.5f, 1}, 2);
                     text_.draw(l.text, img.x + 299, img.y + l.y, F::Medium, col, 2);
                 }
-                if (quiz_->state() == LicenceQuiz::State::Failed) quizFailedShown_ = true;
             }
             if (movie_.active) draw_movie(o.x + 48, o.y + 168, 600, 300);  // paVid
             if (popupOpen_) {
@@ -567,7 +612,8 @@ void App::menu_draw() {
                 r_->quad(m.x + 1, m.y + 1, 453, 111, nullptr, {1, 1, 1, 1});
                 draw_bar(m.x + 2, m.y + 2, 447, 16, giris_.find("Label12") ? giris_.find("Label12")->text("Caption") : "", kPanel, {0, 0, 0}, F::Medium);
                 for (int i = 1; i <= 4; ++i)
-                    if (const DfmObject* b = giris_.find("btHarita" + std::to_string(i))) draw_button(*b, m, i == 1 || (profile_ && profile_->unlocked() >= i));
+                    if (const DfmObject* b = giris_.find("btHarita" + std::to_string(i)))
+                        draw_button(*b, m, demo_ || i == 1 || (profile_ && profile_->unlocked() >= i));
             }
             break;
         }
@@ -583,9 +629,9 @@ void App::menu_draw() {
         text_.draw(exe_->ansi_or(exe_va::kLoaderTitle, "Harita Yükleniyor"), 512, f.y + 10, F::Huge, {1, 1, 1, 1}, 2);
         if (m)
             if (const Texture* t = image(m->loadingImage)) r_->quad(f.x, f.y + 57, 443, 150, t);
-        static const std::uint32_t kTitles[] = {0x52d300, 0x528ca0, 0x50671c, 0x521014};
+        static const std::uint32_t kTitles[] = {0x52d300, 0x528ca0, 0x50671c, 0x521014, 0x52a66c};
         const int s = static_cast<int>(timeLimit_);
-        const std::string title = (loadingMap_ >= 1 && loadingMap_ <= 4 ? exe_->ansi_or(kTitles[loadingMap_ - 1], "") : std::string()) +
+        const std::string title = (loadingMap_ >= 1 && loadingMap_ <= 5 ? exe_->ansi_or(kTitles[loadingMap_ - 1], "") : std::string()) +
                                   std::format("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) +
                                   exe_->ansi_or(0x52d340, " - Toplaman gereken puan : ") + std::to_string(required_) + ")";
         float ty = f.y + 215;

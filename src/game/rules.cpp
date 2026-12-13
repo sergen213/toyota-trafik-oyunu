@@ -63,11 +63,12 @@ void Rules::reset_attempt() {
 
 void Rules::push(std::string text, double now) {
     if (text.empty()) return;
+    msgs_.clear();  // 0x5084d8 replaces the shared HUD warning and its shadow
     msgs_.push_back({std::move(text), now + kMessageSeconds});
 }
 
 void Rules::expire(double now) {
-    std::erase_if(msgs_, [now](const Message& m) { return m.until <= now; });
+    if (!msgs_.empty() && msgs_.front().until < now) msgs_.clear();
 }
 
 void Rules::event(Event e, double now) {

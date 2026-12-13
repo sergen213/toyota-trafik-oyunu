@@ -17,9 +17,11 @@ TEST(Rules, PenaltiesBonusesAndReportCounters) {
     EXPECT_EQ(r.score(), 2 - 10 - 15 + 40 + 100);
     EXPECT_EQ(r.green, 1);
     EXPECT_EQ(r.red, 1);
-    ASSERT_EQ(r.messages().size(), 2u);  // bonuses are silent
-    EXPECT_EQ(r.messages()[0].text, "Kırmızı Işıkta Geçtin (-10)");
-    r.expire(Rules::kMessageSeconds + 0.1);
+    ASSERT_EQ(r.messages().size(), 1u);  // one warning slot, bonuses are silent
+    EXPECT_EQ(r.messages()[0].text, "Daha Dikkatli Ol (-15)");
+    r.expire(2.0);
+    EXPECT_FALSE(r.messages().empty());
+    r.expire(2.001);
     EXPECT_TRUE(r.messages().empty());
     const auto rep = r.report(77);
     EXPECT_NE(rep.find("TOPLAM PUAN: 77"), std::string::npos);
@@ -57,6 +59,29 @@ TEST(Quiz, PassesAfterNeedCorrectAndFailsAfterTen) {
     for (int i = 0; i < 10; ++i) f.answer((f.current().correct_line() + 1) % 3);
     EXPECT_EQ(f.state(), LicenceQuiz::State::Failed);
     EXPECT_EQ(f.asked(), 10);
+}
+
+TEST(Quiz, RetryScoresFirstClickOnLastQuestionWithoutRedrawingIt) {
+    const auto b = bank();
+    LicenceQuiz q(b, 8, 3);
+    for (int i = 0; i < 9; ++i) {
+        const int right = q.current().correct_line();
+        q.answer(i < 6 ? right : (right + 1) % 3);
+    }
+    const auto last = q.current();
+    q.answer(last.correct_line());
+    ASSERT_EQ(q.state(), LicenceQuiz::State::Failed);
+    q.restart_round();
+    EXPECT_EQ(q.correct(), 0);
+    EXPECT_EQ(q.asked(), 0);
+    EXPECT_EQ(q.current().q, last.q);
+    EXPECT_EQ(q.current().perm, last.perm);
+    EXPECT_EQ(q.answer(last.correct_line()), 10);
+    EXPECT_EQ(q.correct(), 1);
+    EXPECT_EQ(q.asked(), 1);
+    EXPECT_NE(q.current().q, last.q);
+    for (int i = 0; i < 7; ++i) q.answer(q.current().correct_line());
+    EXPECT_EQ(q.state(), LicenceQuiz::State::Passed);
 }
 
 TEST(Quiz, OnlyLicenceQuestionsAndNoImmediateRepeat) {

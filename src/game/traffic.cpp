@@ -15,7 +15,10 @@ const VehicleType kVehicleTypes[16] = {
 
 namespace {
 
-constexpr float kStopLine = 8.3f;        // TEtkiIsik distance (0x4104cccd)
+// TCisim.Create / 0x53b138: default driver byte +0x95 is 25.
+constexpr float kGap = 3.0f - 25.0f / 14 * 0.1f;
+constexpr float kJunctionSpeed = 15.0f + 25 * 25.0f / 255;
+constexpr float kLimitOffset = 30 * 25.0f / 255;
 constexpr double kViolationEvery = 15.0;  // Canlilar.Progress 0x53d294
 constexpr float kRideHeight = 0.72f;
 
@@ -27,13 +30,42 @@ float approach(float cur, float target, float step) {
 glm::vec3 flat(glm::vec3 v) { return {v.x, 0, v.z}; }
 glm::vec3 right_of(glm::vec3 f) { return glm::normalize(glm::cross(glm::normalize(flat(f)), glm::vec3(0, 1, 0))); }
 
+// Horizontal projection of the original oriented actor / probe boxes (0x5363ac).
+bool overlaps(glm::vec3 center, glm::vec3 forward, float length, float width, const Vehicle& car) {
+    const glm::vec3 d = flat(car.position() - center), f = glm::normalize(flat(car.forward()));
+    const glm::vec3 side = right_of(forward), otherSide = right_of(f);
+    const float l = car.params().length, w = car.params().width;
+    for (const auto axis : {forward, side, f, otherSide}) {
+        const float extent = length * std::abs(glm::dot(forward, axis)) + width * std::abs(glm::dot(side, axis)) +
+                             l * std::abs(glm::dot(f, axis)) + w * std::abs(glm::dot(otherSide, axis));
+        if (2 * std::abs(glm::dot(d, axis)) > extent) return false;
+    }
+    return true;
+}
+
+bool pedestrian_blocked_by(const Pedestrian& p, const Car& car) {
+    return overlaps(p.pos + p.dir * 0.75f, p.dir, 1.5f, 0.37f, *car.body);
+}
+
+bool on_road(const Pedestrian& p, const MapWalk& w) {
+    return w.crossing && p.along > 2.8f && w.len - p.along > 2.8f;
+}
+
 }  // namespace
 
 Sim::Sim(const MapData& map, const std::vector<CarParams>& carParams, const std::vector<glm::vec3>& carColors, Config cfg)
-    : map_(map), cfg_(cfg), phys_(std::make_unique<Physics>()), rng_(cfg.seed) {
-    for (const auto& b : map_.boxes)
-        phys_->add_static_box({b.center[0], b.center[1], b.center[2]}, {b.size[0], b.size[1], b.size[2]},
-                              {b.facing[0], b.facing[1], b.facing[2]});
+    : map_(map), cfg_(std::move(cfg)), phys_(make_physics(cfg_.backend, cfg_.physicsHz)), rng_(cfg_.seed),
+      view_(map.roads.size()), zebras_(map.roads.size()), crossedRoad_(map.walks.size(), -1) {
+    // TEtkiKesisme has two records per crossing in the shared connection namespace.
+    for (const auto& x : map_.crossings) {
+        const auto owner = static_cast<std::size_t>(x.onConn), other = static_cast<std::size_t>(x.walk);
+        const int a = map_.connIndex.at(owner), b = map_.connIndex.at(other);
+        if (map_.connKind.at(owner) == 0 && map_.connKind.at(other) == 1)
+            zebras_.at(static_cast<std::size_t>(a)).push_back({b, x.toward, x.dist});
+        else if (map_.connKind.at(owner) == 1 && map_.connKind.at(other) == 0)
+            crossedRoad_.at(static_cast<std::size_t>(a)) = b;
+    }
+    phys_->load_boxes(map_.boxes);
     cars_.resize(16);
     for (int i = 0; i < 16; ++i) {
         Car& c = cars_[static_cast<std::size_t>(i)];
@@ -45,15 +77,16 @@ Sim::Sim(const MapData& map, const std::vector<CarParams>& carParams, const std:
     // All 16 TAraba objects exist for the whole map (factory 0x4fe0f0); idle ones are parked far away.
     for (int i = 0; i < 16; ++i) {
         Car& c = cars_[static_cast<std::size_t>(i)];
-        c.body = std::make_unique<OdeCar>(*phys_, carParams.at(static_cast<std::size_t>(i)),
-                                          glm::vec3(static_cast<float>(i) * 20.0f, -500.0f, -3000.0f), glm::vec3(0, 0, 1));
+        auto params = carParams.at(static_cast<std::size_t>(i));
+        params.tuning = cfg_.tuning;
+        c.body = phys_->create_car(params, {static_cast<float>(i) * 20.0f, -500.0f, -3000.0f}, {0, 0, 1});
         c.body->set_enabled(false);
     }
     int activeAi = 0;
     for (const auto& s : map_.cars) {
         if (s.car < 0 || s.car >= 16) continue;
         Car& c = cars_[static_cast<std::size_t>(s.car)];
-        if (!c.player && activeAi >= cfg_.activeCarLimit) continue;
+        if (!c.player && activeAi + 1 >= cfg_.activeCarLimit) continue;
         // AI cruise speed = Random(50)+25 at the Talim placement (0x52d430).
         const float cruise = c.player ? s.speed : static_cast<float>(std::uniform_int_distribution<int>(0, 49)(rng_) + 25);
         activate(c);
@@ -83,23 +116,16 @@ Sim::Sim(const MapData& map, const std::vector<CarParams>& carParams, const std:
             LevelCrossing x;
             x.light = static_cast<int>(i);
             const glm::vec3 N = node(L.on), f = glm::normalize(flat(N - node(L.toward)));
-            x.pos = N - f * 4.5f + right_of(f) * 3.3f;  // post on the kerb of the approach lane [G]
+            x.pos = N - f * 3.2f + right_of(f) * 3.2f;  // TDingDing.Place 0x509fd0
             x.facing = -f;
             crossings_.push_back(x);
         }
         hasTrain_ = !crossings_.empty() && map_.nodes.size() > 22;
         if (hasTrain_) train_.x = node(22).x;
     }
-    phys_->onDynamicContact = [this](dBodyID a, dBodyID b, float dv) {
-        Car& p = player();
-        if (!p.body) return;
-        const bool pa = p.body->owns(a), pb = p.body->owns(b);
-        if (pa == pb) return;
-        const dBodyID other = pa ? b : a;
-        bool otherCar = false;
-        for (const auto& c : cars_)
-            if (!c.player && c.body && c.body->owns(other)) otherCar = true;
-        if (!otherCar || dv < 0.5f) return;
+    phys_->onDynamicContact = [this](const Vehicle* a, const Vehicle* b, float dv) {
+        const Vehicle* controlled = player().body.get();
+        if (!a || !b || a == b || (a != controlled && b != controlled) || dv < 0.5f) return;
         ++crashSounds;
         if (wall_ > lastCrashPenalty_ + 1.0) {
             lastCrashPenalty_ = wall_;
@@ -108,10 +134,10 @@ Sim::Sim(const MapData& map, const std::vector<CarParams>& carParams, const std:
     };
     // Up to 10 active pedestrians (spawner 0x53c780); maps without sidewalks (Talim, Otoban) have none.
     if (!map_.walks.empty()) {
-        peds_.resize(10);
+        peds_.resize(15);
         for (std::size_t i = 0; i < peds_.size(); ++i) {
             Pedestrian& p = peds_[i];
-            p.model = static_cast<int>(i * 3 % 15);
+            p.model = static_cast<int>(i);
             // Clothes tint: Insanlar-<type>-Renkler entry [idx-1], else a random entry (0x5467af).
             const auto type = static_cast<std::size_t>(p.model / 5);
             if (type < cfg_.pedColors.size() && !cfg_.pedColors[type].empty()) {
@@ -119,9 +145,9 @@ Sim::Sim(const MapData& map, const std::vector<CarParams>& carParams, const std:
                 const auto idx = static_cast<std::size_t>(p.model % 5);
                 p.tint = idx < list.size() ? list[idx] : list[std::uniform_int_distribution<std::size_t>(0, list.size() - 1)(rng_)];
             }
-            place_pedestrian(p);
-            p.animTime = std::uniform_real_distribution<float>(0, 2)(rng_);
         }
+        update_view(1000);
+        spawn_pedestrians(true);
     }
     lightState_.resize(map_.lights.size());
     groupPhase_.assign(map_.lightGroups.size(), 0);
@@ -131,14 +157,16 @@ Sim::Sim(const MapData& map, const std::vector<CarParams>& carParams, const std:
 
 void Sim::activate(Car& c) {
     c.active = true;
-    c.body->set_enabled(true);
     c.violation = 0;
-    c.runsRed = c.parked = c.unloading = false;
+    c.runsRed = c.parked = c.unloading = c.waitingLight = false;
     c.siren = false;
     c.priority = 0;
-    c.waitingSince = -1;
-    c.signalLeft = c.signalRight = false;
-    // Emergency vehicles drive with the siren on (0x544644) [G: the switch-on site was not found].
+    c.overtaking = -1;
+    c.passedAt = -100;
+    c.unloadRoad = -1;
+    c.signalLeft = c.signalRight = c.reverseLights = c.brakeLights = false;
+    c.body->handbrake = c.body->brake = false;
+    // PlaceOnRoad 0x544f5a calls 0x544644(true) for every non-parked vehicle.
     if (c.type == 12 || c.type == 13) {
         c.siren = true;
         c.priority = c.type == 12 ? 101 : 100;
@@ -146,10 +174,12 @@ void Sim::activate(Car& c) {
 }
 
 void Sim::deactivate(Car& c) {
-    // vmt+0x8c 0x54484c: unlinked, ODE disabled, parked far away, back to the pool.
+    // vmt+0x8c 0x54484c: unlink and return to the inactive pool.
     c.active = false;
     c.parked = c.unloading = c.siren = false;
     c.violation = 0;
+    for (auto& other : cars_)
+        if (other.overtaking == c.type - 1) other.overtaking = -1;
     c.body->place(glm::vec3(static_cast<float>(c.type) * 20.0f, -500.0f, -3000.0f), glm::vec3(0, 0, 1));
     c.body->set_enabled(false);
 }
@@ -161,6 +191,7 @@ void Sim::place(Car& c, int a, int b, float dist, float cruise) {
     const float w = r >= 0 ? map_.roads[static_cast<std::size_t>(r)].width : 6.0f;
     const glm::vec3 pos = A + f * dist + right_of(f) * (w / 4) + glm::vec3(0, kRideHeight, 0);
     c.body->place(pos, f);
+    c.body->set_enabled(true);
     c.road = r;
     c.from = a;
     c.to = b;
@@ -170,6 +201,13 @@ void Sim::place(Car& c, int a, int b, float dist, float cruise) {
     c.lateral = w / 4;
 }
 
+float Sim::half_extent(const Car& c) const {
+    const glm::vec3 axis = glm::normalize(flat(node(c.to) - node(c.from)));
+    const glm::vec3 fw = glm::normalize(flat(c.body->forward()));
+    const auto& p = c.body->params();
+    return (std::abs(glm::dot(axis, fw)) * p.length + std::abs(glm::cross(axis, fw).y) * p.width) / 2;
+}
+
 float Sim::remaining(const Car& c) const {
     if (c.to < 0 || !c.body) return 0;
     const glm::vec3 A = node(c.from), B = node(c.to), P = c.body->position();
@@ -177,7 +215,7 @@ float Sim::remaining(const Car& c) const {
     const float len = glm::length(d);
     if (len < 1e-3f) return 0;
     const float along = glm::dot(flat(P - A), d / len);
-    return std::max(0.0f, len - along);
+    return len - along - half_extent(c);  // 0x53b068 measures from the leading edge
 }
 
 int Sim::slot_of(int n, int neighbour) const {
@@ -188,11 +226,20 @@ int Sim::slot_of(int n, int neighbour) const {
 }
 
 void Sim::set_paused(bool p) {
-    if (paused_ && !p) {
-        // Resume (0x5081a8): AI cars get a new random cruise speed Random(65)+25.
-        for (auto& c : cars_)
-            if (c.active && !c.player) c.cruise = static_cast<float>(std::uniform_int_distribution<int>(0, 64)(rng_) + 25);
+    if (p == paused_) return;
+    // 0x5081a8 rolls once, then assigns the same cruise to the entire fleet.
+    const float cruise = p ? 0.0f : static_cast<float>(map_.index == 5 ? std::uniform_int_distribution<int>(90, 99)(rng_)
+                                                                      : std::uniform_int_distribution<int>(25, 89)(rng_));
+    for (auto& c : cars_) {
+        if (!c.active) continue;
+        c.cruise = cruise;
+        if (p) {
+            c.body->set_kmh(0);
+            c.cmd = 0;
+        }
     }
+    for (auto& walker : peds_)
+        if (walker.active) walker.cruise = p ? 0.0f : 3.0f;
     paused_ = p;
     phys_->set_paused(p);
 }
@@ -205,9 +252,14 @@ void Sim::toggle_signal(bool left) {
     (left ? c.signalLeftRoad : c.signalRightRoad) = on ? c.road : -1;
 }
 
+void Sim::sound_horn(const Car& c) {
+    ++hornSounds;
+    if (onHorn) onHorn(c);
+}
+
 void Sim::horn() {
     Car& c = player();
-    ++hornSounds;
+    sound_horn(c);
     if (wall_ < c.lastHorn + 5.0) rules_.event(Rules::Event::HornSpam, wall_);
     c.lastHorn = wall_;
     if (c.inHospitalZone) {  // 0x547266: the flag is cleared after the penalty
@@ -248,12 +300,13 @@ int Sim::car_ahead(const Car& me, float* gap) const {
     int best = -1;
     float bestGap = 1e9f;
     const float mine = remaining(me);
+    const float half = half_extent(me);
     for (std::size_t i = 0; i < cars_.size(); ++i) {
         const Car& o = cars_[i];
         if (&o == &me || !o.active || o.road != me.road || o.to != me.to) continue;
-        if (o.parked && std::abs(o.lateral - me.lateral) > 1.8f) continue;  // parked at the kerb, not in my lane
-        const float g = mine - remaining(o) - o.body->params().length;
-        if (g > -1.0f && g < bestGap) {
+        const float extent = half_extent(o);
+        const float g = mine - remaining(o) - 2 * extent;
+        if (g + extent + half > 0 && g < bestGap) {
             bestGap = g;
             best = static_cast<int>(i);
         }
@@ -262,36 +315,48 @@ int Sim::car_ahead(const Car& me, float* gap) const {
     return best;
 }
 
+bool Sim::in_probe(const Car& car, const Car& other, float speed) const {
+    // 0x54093c: projected speed probe, aligned to the steering pivot.
+    const float len = car.player ? std::clamp(speed / 8, 1.5f, 30.0f) : std::clamp(speed / 3, kGap + 1, 30.0f);
+    const glm::vec3 fw = glm::normalize(flat(car.body->forward()));
+    const glm::vec3 axis = fw * std::cos(car.body->steer) + right_of(fw) * std::sin(car.body->steer);
+    const glm::vec3 front = car.body->position() + fw * (car.body->params().length / 2);
+    return overlaps(front + axis * (len / 2), axis, len, 2, *other.body);
+}
+
 void Sim::choose_route(Car& c) {
     // 0x538444/0x53833c: random legal exit at the last queued node, no U-turn,
     // no same node, respect one-way roads.
     while (c.route.size() < 3) {
         const int prev = c.route.empty() ? c.from : (c.route.size() >= 2 ? c.route[c.route.size() - 2] : c.to);
         const int cur = c.route.empty() ? c.to : c.route.back();
-        std::vector<int> opts;
+        int chosen = -1, count = 0;
         for (std::size_t r = 0; r < map_.roads.size(); ++r) {
             const auto& rd = map_.roads[r];
             int other = -1;
             if (rd.a == cur && rd.aToB) other = rd.b;
             else if (rd.b == cur && rd.bToA) other = rd.a;
             if (other < 0 || other == prev || other == cur) continue;
-            opts.push_back(other);
+            if (std::uniform_int_distribution<int>(1, ++count)(rng_) == 1) chosen = other;
         }
-        if (opts.empty()) {
-            // Dead end: the original queue stops; allow the U-turn so the car keeps moving.
-            opts.push_back(prev);
-        }
-        c.route.push_back(opts[std::uniform_int_distribution<std::size_t>(0, opts.size() - 1)(rng_)]);
+        if (chosen < 0) break;
+        c.route.push_back(chosen);
     }
 }
 
 void Sim::advance_link(Car& c) {
-    if (c.route.empty()) return;
+    if (c.route.empty()) {
+        deactivate(c);
+        c.road = c.from = c.to = -1;
+        return;
+    }
     const int next = c.route.front();
     c.route.erase(c.route.begin());
     c.from = c.to;
     c.to = next;
     c.road = map_.road_between(c.from, c.to);
+    c.overtaking = -1;
+    choose_route(c);
 }
 
 void Sim::ai_control(Car& c, double dtd) {
@@ -303,8 +368,15 @@ void Sim::ai_control(Car& c, double dtd) {
         return;
     }
     choose_route(c);
-    const float rem0 = remaining(c);
-    if (rem0 < 1.0f) advance_link(c);
+    float handoff = 1;
+    if (!c.route.empty()) {
+        const int in = slot_of(c.to, c.from), out = slot_of(c.to, c.route.front());
+        if (in >= 0 && out >= 0 && (out - in + 4) % 4 == 3) {
+            const int next = map_.road_between(c.to, c.route.front());
+            handoff = map_.roads[static_cast<std::size_t>(next)].width / 2;  // turn 10, 0x53afa0
+        }
+    }
+    if (remaining(c) < handoff) advance_link(c);
     if (c.road < 0 || c.to < 0) return;
     const float w = map_.roads[static_cast<std::size_t>(c.road)].width;
     const float kmh = c.body->kmh();
@@ -318,70 +390,97 @@ void Sim::ai_control(Car& c, double dtd) {
             const int d = ((sOut - sIn) % 4 + 4) % 4;  // 1 = left turn, 3 = right turn (right-hand traffic)
             const float dd = std::clamp(r, 10.0f, 21.0f);
             float k = (d == 1 || d == 3) && dd < 20 ? (20 - dd) / 27 : 0;
-            if (d == 1) k = -2 * k;
+            if (d == 3) k = -2 * k;
             lane += k;
         }
     }
     if (c.body->params().width / 2 > lane) lane = 2 * lane - c.body->params().width / 2;
-    if (c.type == 14) school_bus(c, dtd);
-    if (c.unloading) lane = 2.2f;
-    // Overtaking a parked car on the same lane (0x5398f8, simplified): use the opposite lane.
+    if (c.type == 14) school_bus(c);
+    if (c.unloading) lane = 2.1f;
     float gap = 0;
     const int ahead = car_ahead(c, &gap);
-    const bool overtake = ahead >= 0 && cars_[static_cast<std::size_t>(ahead)].parked && gap < 18 && r > 4 && map_.index != 5;
-    if (overtake) {
-        if (!c.signalLeft) ++hornSounds, c.signalLeft = true;  // honk 0x5412a4 [audible only near the camera]
-        lane = -w / 4;
-    } else if (c.signalLeft && !c.unloading) {
-        c.signalLeft = false;
+    const bool blocked = ahead >= 0 && in_probe(c, cars_[static_cast<std::size_t>(ahead)], kmh);
+    // 0x5398f8 / 0x539a50: only start when the next 40 m are clear apart from the candidate.
+    auto clear_to_pass = [&](int candidate, bool starting) {
+        for (const auto& other : cars_) {
+            if (!other.active || &other == &c || other.type - 1 == candidate || other.road != c.road || (starting && other.parked)) continue;
+            const float next = other.to == c.to ? remaining(other) + half_extent(other)
+                                                 : map_.roads[static_cast<std::size_t>(c.road)].len - remaining(other) - half_extent(other);
+            const float delta = r + half_extent(c) - next;
+            if (delta > 0 && delta <= 40) return false;
+        }
+        return true;
+    };
+    if (map_.index != 5 && blocked && c.overtaking < 0 && !c.unloading) {
+        const Car& o = cars_[static_cast<std::size_t>(ahead)];
+        const float driven = map_.roads[static_cast<std::size_t>(c.road)].len - r - 2 * half_extent(c);
+        if (!o.unloading && (o.parked || (remaining(o) > 40 && o.body->kmh() + 10 < c.cruise && driven > 4)) &&
+            clear_to_pass(ahead, true)) {
+            c.overtaking = ahead;
+            sound_horn(c);
+        }
     }
+    if (c.overtaking >= 0) {
+        const Car& other = cars_[static_cast<std::size_t>(c.overtaking)];
+        const float rear = r + 2 * half_extent(c);
+        if (!other.active || other.road != c.road || rear + c.body->params().length / 2 < remaining(other) ||
+            r < 20 || !clear_to_pass(c.overtaking, false)) {
+            c.overtaking = -1;
+            c.passedAt = wall_;
+            c.signalLeft = false;
+        } else {
+            c.signalLeft = remaining(other) <= rear;
+            c.signalRight = !c.signalLeft;
+            if (c.signalLeft) {
+                // 0x5433cd: assign the opposing lane target immediately. Only the
+                // return uses Approach; easing out makes the bumper reach the car first.
+                c.lateral = lane = -w / 4;
+            }
+        }
+    }
+    const bool overtake = c.overtaking >= 0;
     c.lateral = approach(c.lateral, lane, (c.unloading ? 1.0f : 2.0f) * dt);
+    crossing_rules(c, r, kmh);
     // Traffic lights: TEtkiIsik.Etkile 0x53b6d8; emergency cars with the siren on ignore them.
+    c.waitingLight = false;
     for (std::size_t i = 0; i < map_.lights.size() && !c.siren; ++i) {
         const auto& L = map_.lights[i];
         if (L.on != c.to || L.toward != c.from) continue;
         const auto& s = lightState_[i];
         if (!(s.red || s.yellow)) continue;
+        const float d = r - L.dist;
+        if (d <= 0 || d >= kmh + 1) continue;
         if (c.runsRed) {
-            if (r > kStopLine && r < kStopLine + 1.0f) {
-                c.violation = 1;
-                c.runsRed = false;
-            }
+            if (d < 1) c.violation = 1;
             continue;
         }
-        if (r > kStopLine && r < kStopLine + kmh + 1.0f) {
-            const float limit = r < kStopLine + 1.0f ? 0.0f : r - kStopLine;
-            c.target = std::min(c.target, std::max(limit, 0.0f));
-            if (c.target < 0.01f) c.target = 0;
-        }
+        c.waitingLight = true;
+        c.target = d < 1 ? 0 : std::min(c.target, d);
     }
     // Following: blocked by the car ahead; stop behind an unloading school bus within 25 m (0x539bfc).
     if (ahead >= 0 && !overtake) {
         const Car& o = cars_[static_cast<std::size_t>(ahead)];
-        if (o.unloading && gap < 25) c.target = std::min(c.target, std::max(gap - 4.0f, 0.0f));
-        else if (gap < 8.0f) c.target = std::min(c.target, std::max(kmh / 2 - (8.0f - gap) * 4, 0.0f));
+        if (o.unloading && gap < 25) c.target = std::min(c.target, std::max(gap - 1, 0.0f));
+        if (blocked) {
+            const float limit = kmh < 10 && gap > 2 ? o.body->kmh() : std::max(gap - kGap, 0.0f);
+            c.target = std::min(c.target, limit);
+        }
     }
-    if (c.unloading) c.target = r >= 8 && c.lateral >= 2.0f ? 0.0f : std::min(c.target, 15.0f);
-    // Unsignalled junctions: give way (0x5390d0); waiting more than 4 s breaks deadlocks.
-    int code = 0;
-    if (!right_of_way(c, &code)) {
-        if (c.waitingSince < 0) c.waitingSince = wall_;
-        if (wall_ - c.waitingSince < 4.0) c.target = std::min(c.target, std::max(r - 4.0f, 0.0f));
-    } else {
-        c.waitingSince = -1;
-    }
-    // Steering toward a look-ahead point on the lane (next road near the end).
+    if (c.unloadStopped >= 0 && c.unloading) c.target = std::min(c.target, approach(kmh, 0, 10 * dt));
+    if (kmh > map_.speedLimit * 1.1f) c.target = std::min(c.target, map_.speedLimit - 5 + kLimitOffset);
+    if (c.target > 0) junction_rules(c, r, kmh);
+    // 0x53a940 follows the active link, looking ahead half a length plus the car's +0x18.
     const glm::vec3 P = c.body->position();
     const glm::vec3 A = node(c.from), B = node(c.to);
     const glm::vec3 f = glm::normalize(flat(B - A));
-    const float look = 6.0f;
-    glm::vec3 tp;
-    if (r > look || c.route.empty()) {
-        tp = B - f * std::max(r - look, 0.0f) + right_of(f) * c.lateral;
-    } else {
-        const glm::vec3 N = node(c.route.front());
-        const glm::vec3 f2 = glm::normalize(flat(N - B));
-        tp = B + f2 * (look - r) + right_of(f2) * c.lateral;
+    const float look = c.body->params().length / 2 + 2.0f;
+    const glm::vec3 tp = A + f * (glm::dot(P - A, f) + look) + right_of(f) * c.lateral;
+    if (!c.route.empty()) {
+        const int next = map_.road_between(c.to, c.route.front());
+        const float nextWidth = map_.roads[static_cast<std::size_t>(next)].width;
+        const bool junction = slot_of(c.to, c.from) >= 0;
+        if (r - nextWidth < kmh && (junction || glm::dot(f, glm::normalize(flat(node(c.route.front()) - B))) < 0.8660254f))
+            c.target = std::min(c.target, std::max(kJunctionSpeed, r));
     }
     const glm::vec3 fw = glm::normalize(flat(c.body->forward()));
     const glm::vec3 to = glm::normalize(flat(tp - P) + glm::vec3(1e-4f, 0, 0));
@@ -389,13 +488,16 @@ void Sim::ai_control(Car& c, double dtd) {
     c.body->steer = std::clamp(ang * 1.5f, -1.0f, 1.0f);
     // Curve slow-down (0x5429a4).
     if (c.target > 5 && !overtake) c.target = std::min(c.target, std::max(10.0f, c.target - std::abs(c.body->steer) * (c.target - 1.5f)));
-    const float accel = kmh > c.target ? (map_.index == 5 ? 100.0f : 50.0f) : 25.0f;
-    c.cmd = approach(c.cmd, c.target, accel * dt);
+    float accel = kmh > c.target ? (map_.index == 5 ? 100.0f : 50.0f) : 25.0f;
+    if (blocked && !overtake && (kmh >= 10 || gap <= 2)) accel = std::max(accel, 2 * kmh);
+    c.cmd = approach(kmh, c.target, accel * dt);
     c.body->set_kmh(c.cmd);
     c.body->motorRunning = true;
     c.brakeLights = kmh < 2 || (kmh > 0 && (kmh - c.target) / kmh > 0.0025f);
     // Turn signals within 30 m of the node, toward the next route node (0x542958/0x542874).
-    if (!overtake && !c.unloading && !c.route.empty()) {
+    if (!overtake && wall_ - c.passedAt < 2) {
+        c.signalRight = true;
+    } else if (!overtake && !c.unloading && !c.route.empty()) {
         const int sIn = slot_of(c.to, c.from), sOut = slot_of(c.to, c.route.front());
         const int d = sIn >= 0 && sOut >= 0 ? ((sOut - sIn) % 4 + 4) % 4 : 2;
         c.signalLeft = r < 30 && d == 1;
@@ -404,11 +506,12 @@ void Sim::ai_control(Car& c, double dtd) {
 }
 
 void Sim::update_player_road(Car& c) {
-    if (c.to < 0) return;
+    if (c.to < 0 || c.road < 0) return;
     const glm::vec3 P = flat(c.body->position());
     const glm::vec3 T = flat(node(c.to));
     if (glm::length(P - T) < 5.0f) return;  // still inside the junction
-    if (remaining(c) > 0.01f) return;        // still on the current road (before the node)
+    // A near-side turn can leave the junction without ever crossing the old road's end plane.
+    if (remaining(c) > map_.roads[static_cast<std::size_t>(c.road)].width / 2) return;
     // Left the node: pick the road out of `to` best matching the heading.
     const glm::vec3 fw = glm::normalize(flat(c.body->forward()));
     int bestRoad = -1, bestOther = -1;
@@ -417,7 +520,9 @@ void Sim::update_player_road(Car& c) {
         const auto& rd = map_.roads[r];
         int other = rd.a == c.to ? rd.b : rd.b == c.to ? rd.a : -1;
         if (other < 0) continue;
-        const float d = glm::dot(fw, glm::normalize(flat(node(other) - T)));
+        const auto direction = glm::normalize(flat(node(other) - T));
+        if (glm::dot(P - T, direction) <= 0) continue;
+        const float d = glm::dot(fw, direction);
         if (d > best) {
             best = d;
             bestRoad = static_cast<int>(r);
@@ -448,13 +553,6 @@ void Sim::update_player_road(Car& c) {
     c.from = node0;
     c.to = bestOther;
     c.road = bestRoad;
-    // Wrong way (0x539bb8): travelling against a one-way flag, once per road.
-    const auto& rd = map_.roads[static_cast<std::size_t>(bestRoad)];
-    const bool allowed = rd.a == c.from ? rd.aToB : rd.bToA;
-    if (!allowed && c.wrongWayRoad != bestRoad) {
-        c.wrongWayRoad = bestRoad;
-        rules_.event(Rules::Event::WrongWay, wall_);
-    }
 }
 
 void Sim::player_rules(Car& c) {
@@ -465,14 +563,22 @@ void Sim::player_rules(Car& c) {
         const glm::vec3 A = flat(node(c.from)), B = flat(node(c.to)), P = flat(c.body->position());
         const glm::vec3 d = glm::normalize(B - A);
         const float off = std::abs(glm::dot(P - A, right_of(d)));
-        if (off > map_.roads[static_cast<std::size_t>(c.road)].width) return;
+        const auto& road = map_.roads[static_cast<std::size_t>(c.road)];
+        if (off > road.width) return;
+        // 0x53b1c8 measures the rear's distance from the origin, not speed.
+        const bool allowed = road.a == c.from ? road.aToB : road.bToA;
+        if (!c.siren && !allowed && c.wrongWayRoad != c.road && road.len - rem - 2 * half_extent(c) > 5) {
+            c.wrongWayRoad = c.road;
+            rules_.event(Rules::Event::WrongWay, wall_);
+        }
+        crossing_rules(c, rem, kmh);
     }
     for (std::size_t i = 0; i < map_.lights.size(); ++i) {
         const auto& L = map_.lights[i];
         if (L.on != c.to || L.toward != c.from) continue;
         const auto& s = lightState_[i];
         const int id = static_cast<int>(i);
-        if ((s.red || s.yellow) && rem > kStopLine - 1.0f && rem < kStopLine && wall_ > c.lastLightPenalty + 2.0) {
+        if (!c.siren && (s.red || s.yellow) && rem > L.dist - 1.0f && rem < L.dist && wall_ > c.lastLightPenalty + 2.0) {
             if (s.red) {
                 rules_.event(Rules::Event::RedLight, wall_);
                 c.lastLightPenalty = wall_;
@@ -483,32 +589,106 @@ void Sim::player_rules(Car& c) {
                 c.lightPenalised = id;
             }
         }
-        if (s.green && rem < kStopLine && c.lightGreenCredited != id && c.lightPenalised != id) {
+        if (s.green && rem < L.dist && c.lightGreenCredited != id && c.lightPenalised != id) {
             c.lightGreenCredited = id;
             rules_.event(Rules::Event::GreenPass, wall_);
         }
     }
     // Speeding (0x5464a2): above limit + limit/10, repeats every 3 s.
-    if (kmh > map_.speedLimit * 1.1f && wall_ > c.lastSpeeding + 3.0) {
+    if (kmh > map_.speedLimit * 1.1f && kmh > c.cruise && wall_ > c.lastSpeeding + 3.0) {
         c.lastSpeeding = wall_;
         rules_.event(Rules::Event::Speeding, wall_);
     }
     // Entering a junction too fast (0x53c1c4): speed - 30 > remaining distance.
-    if (kmh - 30.0f > rem && rem > 0.5f && wall_ > c.lastJunction + 4.0) {
+    if (!c.siren && kmh - 30.0f > rem && slot_of(c.to, c.from) >= 0 && wall_ > c.lastJunction + 4.0) {
         c.lastJunction = wall_;
         rules_.event(Rules::Event::JunctionFast, wall_);
     }
-    // Right of way at unsignalled junctions (0x546367): inside the junction edge without priority, 2 s cooldown.
-    int code = 0;
-    if (!right_of_way(c, &code) && rem < 3.0f && kmh > 3.0f && code > 1 && wall_ > c.lastRowPenalty + 2.0) {
-        c.lastRowPenalty = wall_;
-        rules_.event(code == 2 ? Rules::Event::RightOfWayRight : code == 3 ? Rules::Event::RightOfWayAhead : Rules::Event::RightOfWayLeft, wall_);
-    }
-    // Tailgating (0x546128): distance gate not recovered; 6 m chosen.
-    float gap = 0;
-    if (car_ahead(c, &gap) >= 0 && gap < 6.0f && kmh > 10.0f && wall_ > c.lastTailgate + 3.0) {
+    junction_rules(c, rem, kmh);
+    // 0x546128 tests the forward probe, not a fixed following distance.
+    const int ahead = car_ahead(c, nullptr);
+    if (!c.siren && ahead >= 0 && wall_ > c.lastTailgate + 3 && in_probe(c, cars_[static_cast<std::size_t>(ahead)], kmh)) {
         c.lastTailgate = wall_;
         rules_.event(Rules::Event::Tailgating, wall_);
+    }
+}
+
+void Sim::junction_rules(Car& c, float rem, float kmh) {
+    const int entry = slot_of(c.to, c.from);
+    if (entry < 0) return;
+    const auto& nb = map_.nodes[static_cast<std::size_t>(c.to)].nb;
+    const int left = nb[static_cast<std::size_t>((entry + 1) % 4)];
+    const int ahead = nb[static_cast<std::size_t>((entry + 2) % 4)];
+    const int right = nb[static_cast<std::size_t>((entry + 3) % 4)];
+    // 0x5397c8 uses the greater half-width of the two perpendicular roads.
+    float edge = 0;
+    for (int side : {left, right}) {
+        if (side < 0) continue;
+        const int road = map_.road_between(c.to, side);
+        if (road >= 0) edge = std::max(edge, map_.roads[static_cast<std::size_t>(road)].width / 2);
+    }
+    // 0x539110 releases AI already inside the box. The player scoring site
+    // 0x54630a tests inside it; the exact interaction still needs a runtime trace.
+    if (edge == 0 || rem - edge - 1 >= kmh || (!c.player && rem < edge)) return;
+    const auto next = [](const Car& car) { return car.route.empty() ? -1 : car.route.front(); };
+    const int exit = next(c);
+    // 0x538abc: only the closest vehicle on each incoming link, within 15 m.
+    std::array<const Car*, 3> incoming{};
+    std::array<float, 3> distances{15, 15, 15};
+    const auto junction = node(c.to);
+    const auto f = glm::normalize(flat(junction - node(c.from)));
+    const auto side = right_of(f);
+    bool occupied = c.waitingLight;
+    for (const auto& o : cars_) {
+        if (&o == &c || !o.active || (o.to != c.to && o.from != c.to)) continue;
+        const auto delta = flat(o.body->position() - junction);
+        if (glm::length2(delta) > 225) continue;
+        // 0x538ea0 uses one, two or three quadrants depending on the queued exit.
+        const auto in_quadrant = [&](float across, float along) {
+            return overlaps(junction + (side * across + f * along) * (edge / 2), f, edge, edge, *o.body);
+        };
+        if (exit < 0 ? overlaps(junction, f, 2 * edge, 2 * edge, *o.body)
+                     : in_quadrant(1, -1) || (exit != right && in_quadrant(1, 1)) || (exit == left && in_quadrant(-1, 1)))
+            occupied = true;
+        if (o.to != c.to || o.from == c.from) continue;
+        // A vehicle yielding at a zebra cannot enter the junction. Its actual
+        // footprint still blocks the occupied quadrants above.
+        if (o.yieldingToWalker) continue;
+        const auto index = o.from == right ? 0u : o.from == ahead ? 1u : 2u;
+        const float distance = remaining(o) + half_extent(o);
+        if (distance < distances[index]) {
+            distances[index] = distance;
+            incoming[index] = &o;
+        }
+    }
+    int code = 0;
+    const bool turning = exit >= 0 && exit != ahead;
+    for (std::size_t i = 0; !occupied && i < incoming.size(); ++i) {
+        const auto* other = incoming[i];
+        if (!other || c.priority > other->priority) continue;
+        if (c.priority < other->priority) {
+            occupied = true;
+            break;
+        }
+        if (other->waitingLight) continue;
+        const int out = next(*other);
+        if (i == 0) {
+            if (exit == right || (out != left && !turning)) continue;
+        } else if (i == 1) {
+            if (!turning || (exit == right && out != right)) continue;
+            if ((out == left || out == right) && remaining(*other) > rem) continue;
+        } else {
+            if (!turning || out == c.from || out != right) continue;
+        }
+        code = static_cast<int>(i) + 2;
+        break;
+    }
+    if (!occupied && !code) return;
+    if (!c.player) {
+        c.target = std::min(c.target, std::max(rem - edge - 1, 0.0f));
+    } else if (code > 1 && rem < edge && wall_ > c.lastRowPenalty + 2) {
+        c.lastRowPenalty = wall_;
+        rules_.event(code == 2 ? Rules::Event::RightOfWayRight : code == 3 ? Rules::Event::RightOfWayAhead : Rules::Event::RightOfWayLeft, wall_);
     }
 }
 
@@ -533,100 +713,173 @@ void Sim::violation_generator() {
     }
 }
 
-void Sim::place_pedestrian(Pedestrian& p) {
-    // Random sidewalk within 150 m of the player (initial fill 0x53a054 / respawn 0x53c780).
-    const glm::vec3 P = cars_.empty() || !player().body ? glm::vec3(0) : flat(player().body->position());
-    for (int tries = 0; tries < 200; ++tries) {
-        const auto wi = std::uniform_int_distribution<std::size_t>(0, map_.walks.size() - 1)(rng_);
-        const auto& w = map_.walks[wi];
-        if (w.crossing) continue;
-        if (glm::length(flat(node(w.a)) - P) > 70.0f && tries < 190) continue;
-        p.walk = static_cast<int>(wi);
-        const bool fwd = std::uniform_int_distribution<int>(0, 1)(rng_) != 0;
-        p.from = fwd ? w.a : w.b;
-        p.to = fwd ? w.b : w.a;
-        const float len = glm::length(flat(node(w.b) - node(w.a)));
-        p.along = std::uniform_real_distribution<float>(0, std::max(len - 1, 0.0f))(rng_);
-        p.speed = 0;
-        p.active = true;
-        return;
+void Sim::crossing_rules(Car& c, float rem, float speed) {
+    c.yieldingToWalker = false;
+    for (const auto& x : zebras_[static_cast<std::size_t>(c.road)]) {
+        // 0x53a4dc dispatches to 0x53a438 for a crossing measured from the origin.
+        const auto& w = map_.walks[static_cast<std::size_t>(x.walk)];
+        const float distance = x.toward == c.to ? rem - (map_.roads[static_cast<std::size_t>(c.road)].len - x.dist) : rem - x.dist;
+        if (distance <= 0 || distance >= speed + w.width / 2 + 2) continue;
+        for (const auto& p : peds_) {
+            if (!p.active || p.walk != x.walk || !on_road(p, w)) continue;
+            if (!c.player) {
+                // If already across this walker's path, clear it. Stopping here
+                // makes the walker and the driver wait for each other forever.
+                if (pedestrian_blocked_by(p, c)) continue;
+                c.yieldingToWalker = true;
+                c.target = std::min(c.target, std::max(distance - 2, 0.0f));
+            } else if (rules_.messages().empty()) {
+                rules_.notice("Dikkat Yayaya Öncelik Tanı", wall_);
+                if (yieldCount_++ % 5 == 0) ++pedYieldSounds;  // 0x546e5f checks before incrementing
+            }
+            break;
+        }
     }
-    p.active = false;
+}
+
+void Sim::position_pedestrian(Pedestrian& p) {
+    const auto& w = map_.walks[static_cast<std::size_t>(p.walk)];
+    p.dir = glm::normalize(flat(node(p.to) - node(p.from)));
+    p.pos = node(p.from) + p.dir * p.along + right_of(p.dir) * 0.8f;
+    // The renderer bakes the actor's 0.6 m origin down to the feet.
+    if (!on_road(p, w)) p.pos.y += 0.1f;
+}
+
+void Sim::spawn_pedestrians(bool initial) {
+    if (peds_.empty() || (!initial && wall_ <= lastPedSpawn_ + 0.2)) return;
+    std::array<Pedestrian*, 15> pool;
+    int count = 0, active = 0;
+    for (auto& p : peds_) {
+        if (p.active) ++active;
+        else pool[static_cast<std::size_t>(count++)] = &p;
+    }
+    if (active >= 10 || !count) return;
+    for (std::size_t i = 0; i < map_.walks.size(); ++i) {
+        const auto& w = map_.walks[i];
+        if (w.crossing || w.road < 0) continue;
+        const auto road = static_cast<std::size_t>(map_.connIndex[static_cast<std::size_t>(w.road)]);
+        const auto& v = view_[road];
+        if (initial ? !v.visible : !v.spawnWalkers) continue;
+        int from = w.a, to = w.b;
+        if (!initial) {
+            int occupants = 0;
+            for (const auto& p : peds_) occupants += p.active && p.walk == static_cast<int>(i);
+            if (occupants >= std::uniform_int_distribution<int>(1, 3)(rng_)) continue;
+            const auto junction = node(v.toward);
+            if (glm::length2(node(from) - junction) < glm::length2(node(to) - junction)) std::swap(from, to);
+        }
+        const auto slot = static_cast<std::size_t>(std::uniform_int_distribution<int>(0, count - 1)(rng_));
+        auto& p = *pool[slot];
+        pool[slot] = pool[static_cast<std::size_t>(--count)];
+        p.walk = static_cast<int>(i);
+        p.from = from;
+        p.to = to;
+        p.waitingLight = p.latchedLight = -1;
+        p.cruise = initial ? 3.0f : 4.0f;
+        p.speed = p.animTime = 0;
+        p.along = initial ? static_cast<float>(std::uniform_int_distribution<int>(10, 49)(rng_))
+                          : std::max(0.0f, static_cast<float>(std::uniform_int_distribution<int>(0, static_cast<int>(std::round(w.len)) - 1)(rng_)) - w.len / 5);
+        p.active = true;
+        position_pedestrian(p);
+        lastPedSpawn_ = wall_;
+        if (!initial || ++active >= 10 || !count) break;
+    }
 }
 
 void Sim::update_pedestrians(double dtd) {
     const float dt = static_cast<float>(dtd);
-    Car& pl = player();
-    const glm::vec3 P = flat(pl.body->position());
-    const float kmh = pl.body->kmh();
     for (auto& p : peds_) {
         if (!p.active) continue;
-        const glm::vec3 A = node(p.from), B = node(p.to);
-        const float len = std::max(glm::length(flat(B - A)), 0.01f);
-        const glm::vec3 f = flat(B - A) / len;
         const auto& w = map_.walks[static_cast<std::size_t>(p.walk)];
-        // Cruise 4.0 in the game's speed unit; world speeds are scaled by 3 like km/h (0x4e44b8) -> ~1.3 m/s. [G]
-        float target = 4.0f / 3.0f;
-        const float rem = len - p.along;
+        if (w.road >= 0 && !w.crossing) {
+            const auto& view = view_[static_cast<std::size_t>(map_.connIndex[static_cast<std::size_t>(w.road)])];
+            if (!view.visible && !view.spawnWalkers) {
+                p.active = false;
+                continue;
+            }
+        }
+        float target = p.cruise;
+        p.waitingLight = -1;
+        const int road = crossedRoad_[static_cast<std::size_t>(p.walk)];
+        if (road >= 0) {
+            position_pedestrian(p);
+            // 0x5457a8: point already inside the car -> move to the far kerb. The
+            // separate 1.5 m forward probe (0x5456d4) only stops the pedestrian.
+            for (const auto& c : cars_) {
+                if (!c.active || c.road != road) continue;
+                if (overlaps(p.pos, p.dir, 0, 0, *c.body)) {
+                    if (c.player) rules_.event(Rules::Event::PedestrianHit, wall_);
+                    p.along = w.len;
+                    break;
+                }
+                if (pedestrian_blocked_by(p, c)) target = 0;
+            }
+        }
         for (std::size_t i = 0; i < map_.lights.size(); ++i) {
-            const auto& L = map_.lights[i];
-            if (L.on != p.to || L.toward != p.from) continue;
-            const auto& s = lightState_[i];
-            if ((s.red || s.yellow) && rem > L.dist - 0.5f && rem < L.dist + 1.5f) target = 0;
+            const auto& l = map_.lights[i];
+            if (l.on != p.to || l.toward != p.from) continue;
+            const auto& state = lightState_[i];
+            const float d = w.len - p.along - l.dist;
+            if ((state.red || state.yellow) && d > 0 && d < p.speed + 1) {
+                p.waitingLight = static_cast<int>(i);
+                if (d < 1) target = 0;
+            }
         }
-        // Crossing: wait if a car is on the next position (0x5457a8).
-        const glm::vec3 next = A + f * (p.along + 1.5f);
-        if (w.crossing)
-            for (const auto& c : cars_)
-                if (c.active && c.body && glm::length(flat(c.body->position()) - next) < 2.0f) target = 0;
-        p.speed = approach(p.speed, target, 10.0f * dt);
-        p.along += p.speed * dt;
-        if (p.speed > 0.05f) p.animTime += dt * p.speed / (4.0f / 3.0f);
-        p.dir = f;
-        p.pos = A + f * p.along + right_of(f) * 0.8f;
-        // Player hits a pedestrian: -17 (0x54586c).
-        if (kmh > 3.0f && glm::length(P - flat(p.pos)) < 1.3f && wall_ > p.lastHit + 3.0) {
-            p.lastHit = wall_;
-            rules_.event(Rules::Event::PedestrianHit, wall_);
+        for (const auto& ahead : peds_) {
+            if (ahead.active && ahead.walk == p.walk && ahead.to == p.to && ahead.along > p.along && ahead.along - p.along < 0.7f) {
+                target = 0;
+                break;
+            }
         }
-        // Road side of a crossing: "Dikkat Yayaya Öncelik Tanı" when the player approaches (0x546cfc).
-        if (w.crossing && kmh > 5.0f && glm::length(P - flat(p.pos)) < kmh / 3.6f + w.len / 2 + 2 && wall_ > lastYield_ + 5.0) {
-            lastYield_ = wall_;
-            rules_.notice("Dikkat Yayaya Öncelik Tanı", wall_);
-            if (++yieldCount_ % 5 == 0) ++pedYieldSounds;  // 0x509304
+        p.speed = approach(p.speed, target, 10 * dt);
+        p.along += p.speed * dt * (32.0f / 115);  // 0x545bd4 -> 0x5080ac
+        if (p.speed > 0) {
+            const float interval = std::max(30.0f, std::round(1.2f / dt / p.speed));
+            p.animTime += dt * 30 / interval;
+        } else {
+            p.animTime = 0;
         }
-        if (p.along >= len) {
-            std::vector<std::size_t> opts;
+        if (p.along >= w.len) {
+            int next = -1, count = 0;
             for (std::size_t i = 0; i < map_.walks.size(); ++i) {
                 const auto& o = map_.walks[i];
-                if (static_cast<int>(i) == p.walk) continue;
-                if (o.a == p.to || o.b == p.to) opts.push_back(i);
+                if (static_cast<int>(i) == p.walk || (o.a != p.to && o.b != p.to)) continue;
+                if (std::uniform_int_distribution<int>(1, ++count)(rng_) == 1) next = static_cast<int>(i);
             }
-            if (opts.empty()) {
-                std::swap(p.from, p.to);
-            } else {
-                const auto& o = map_.walks[opts[std::uniform_int_distribution<std::size_t>(0, opts.size() - 1)(rng_)]];
-                p.walk = static_cast<int>(&o - map_.walks.data());
-                p.from = p.to;
-                p.to = o.a == p.from ? o.b : o.a;
+            if (next < 0) {
+                p.active = false;
+                continue;
             }
-            p.along = 0;
+            p.walk = next;
+            const auto& o = map_.walks[static_cast<std::size_t>(next)];
+            p.from = p.to;
+            p.to = o.a == p.from ? o.b : o.a;
+            p.along -= w.len;
+            p.waitingLight = -1;
         }
-        if (glm::length(P - flat(p.pos)) > 120.0f) place_pedestrian(p);
+        position_pedestrian(p);
     }
 }
 
 void Sim::update(double dt, const DriveInput& input) {
     wall_ += dt;
-    if (!paused_) update_lights();
+    if (paused_) return;
+    update_lights();
+    rules_.expire(wall_);
+    if (map_.index >= 2 && map_.index <= 4) {
+        update_view(cameraMode_ >= 2 && cameraMode_ <= 4 ? 1000.0f : 170.0f);
+        spawner();
+        spawn_pedestrians(false);
+        update_pedestrians(dt);
+    }
     for (auto& c : cars_) {
         if (!c.active) continue;
         if (c.player) {
-            apply_player_input(*c.body, input, dt, paused_);
+            apply_player_input(*c.body, input, dt, false);
             const bool fwdKey = input.up, backKey = input.down;
             c.brakeLights = input.handbrake || input.brake || (fwdKey && c.body->speed > 0) || (backKey && c.body->speed < 0);
             c.reverseLights = (backKey && c.body->speed >= 0) || (fwdKey && c.body->speed > 0);
-        } else if (!paused_) {
+        } else {
             ai_control(c, dt);
         }
     }
@@ -634,7 +887,6 @@ void Sim::update(double dt, const DriveInput& input) {
         for (auto& c : cars_)
             if (c.active) c.body->update_joints();
     });
-    if (paused_) return;
     time_ += dt;
     Car& p = player();
     update_player_road(p);
@@ -644,10 +896,8 @@ void Sim::update(double dt, const DriveInput& input) {
     player_rules(p);
     bus_rules(p);
     violation_generator();
-    spawner();
+    if (map_.index == 5) spawner();
     if (hasTrain_) update_train(dt);
-    update_pedestrians(dt);
-    rules_.expire(wall_);
 }
 
 }  // namespace tto

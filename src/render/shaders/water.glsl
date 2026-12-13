@@ -9,15 +9,13 @@ vec2 water_uv(vec2 uv, float t, int layer) {
 }
 
 // base0/base1: the water texture sampled at water_uv(..., 0/1). P: world position, eye: camera position,
-// toLight: unit vector toward the sun. occlusion: 1 = open sky in the reflected direction, 0 = blocked.
-vec3 water_shade(vec3 base0, vec3 base1, vec3 P, vec3 eye, vec3 toLight, vec3 amb, vec3 dif, vec3 horizon,
-                 float t, float dist, float occlusion) {
+vec3 water_normal(vec3 base0, vec3 base1, vec3 P, float t, float dist, out float h) {
     // Travelling waves: deep-water dispersion w = sqrt(g k); slope accumulated for the normal. Seven waves with
     // incommensurate lengths spread around one wind direction, so their sum does not form a visible lattice.
     const vec2 dirs[7] = vec2[7](vec2(0.96, 0.28), vec2(0.71, 0.70), vec2(0.99, -0.14), vec2(0.42, 0.91),
                                  vec2(0.83, -0.56), vec2(0.17, 0.99), vec2(0.93, 0.37));
     const float lens[7] = float[7](9.1, 5.7, 3.9, 2.6, 1.73, 1.17, 0.79);
-    float h = 0.0;
+    h = 0.0;
     vec2 slope = vec2(0.0);
     for (int i = 0; i < 7; ++i) {
         float k = 6.2831853 / lens[i];
@@ -30,7 +28,11 @@ vec3 water_shade(vec3 base0, vec3 base1, vec3 P, vec3 eye, vec3 toLight, vec3 am
     slope += (base0.rg - base1.rg) * 0.12;
     // Fade the perturbation with distance so far water stays calm instead of shimmering.
     slope *= exp(-dist / 160.0);
-    vec3 N = normalize(vec3(-slope.x, 1.0, -slope.y));
+    return normalize(vec3(-slope.x, 1.0, -slope.y));
+}
+
+vec3 water_shade(vec3 base0, vec3 base1, vec3 P, vec3 eye, vec3 toLight, vec3 amb, vec3 dif, vec3 horizon,
+                 vec3 N, float h, vec4 reflected) {
     vec3 V = normalize(eye - P);
     float nv = max(dot(N, V), 0.0);
     float fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
@@ -41,7 +43,7 @@ vec3 water_shade(vec3 base0, vec3 base1, vec3 P, vec3 eye, vec3 toLight, vec3 am
     vec3 sky = mix(horizon, zenith, sqrt(clamp(R.y, 0.0, 1.0)));
     // deniz.jpg has strong light spots; keep only a third of its contrast so they read as ripples, not blobs.
     vec3 tex = mix(vec3(0.40, 0.60, 0.70), 0.5 * (base0 + base1), 0.35);
-    vec3 reflection = mix(tex * amb * 0.45, sky, occlusion);
+    vec3 reflection = mix(sky, reflected.rgb, reflected.a);
 
     // Body: the texture pulled toward teal, deeper where the view looks straight down.
     vec3 deep = vec3(0.03, 0.13, 0.18);
@@ -54,7 +56,7 @@ vec3 water_shade(vec3 base0, vec3 base1, vec3 P, vec3 eye, vec3 toLight, vec3 am
     vec3 col = mix(body, reflection, fresnel);
     // Sun glint (Blinn-Phong) and soft highlights on the highest crests.
     vec3 H = normalize(toLight + V);
-    col += dif * (2.2 * pow(max(dot(N, H), 0.0), 220.0) * occlusion);
+    col += dif * (2.2 * pow(max(dot(N, H), 0.0), 220.0) * (1.0 - reflected.a));
     col += vec3(0.75, 0.85, 0.85) * smoothstep(0.82, 1.0, crest) * dot(tex, vec3(0.33)) * 0.3;
     return col;
 }

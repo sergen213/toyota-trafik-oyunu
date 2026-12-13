@@ -180,7 +180,7 @@ TGLOXDynCar ctor 0x4de5cc, game overrides in TMotorlu.Create 0x540a64 and TMotor
 
 ### 4.2 Bodies, geoms, joints (`TGLOXDynCar.Init` 0x4deb58) **[C]**
 
-Local frame: X = right, Y = up, **Z = forward** (steered wheels A/B at +L/2; chase camera sits at local −Z; see §6). **[L]**
+Local frame: +X = driver’s left, +Y = up, **+Z = forward**. With the v2 Yaris facing +Z at X = −1.50, the LF and RF wheel centres measured −0.985 and −2.015 respectively. **[RT]**
 
 - Chassis body (+0x124): box mass `dMassSetBox(m, Density, W, H, L)` then `dSetPoids(m, CMASS)` (oxGLODE extension; "poids" = weight ⇒ total-mass adjust **[L]**), geom `dCreateBox(W,H,L)`.
 - 4 wheel bodies (+0x128..+0x134): sphere mass radius R, `dSetPoids(m, WMASS)`, geom `dCreateSphere(R)`. Positions relative to the chassis centre:

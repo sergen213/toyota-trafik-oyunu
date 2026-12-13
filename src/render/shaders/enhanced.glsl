@@ -2,6 +2,40 @@
 // original game: a raymarched volumetric cloud layer composited over the skybox, and parallax occlusion mapping
 // with height from texture luminance on selected surfaces (GpuMesh::Draw::relief).
 
+// Enhanced finish IDs are shared with GpuMesh::Draw. The original textures are display-referred.
+vec3 eg_environment(vec3 R) {
+    return mix(vec3(0.22, 0.21, 0.19), mix(vec3(0.74, 0.82, 0.92), vec3(0.24, 0.44, 0.76), max(0.0, R.y)),
+               smoothstep(-0.16, 0.08, R.y));
+}
+
+// GGX microfacets, Schlick Fresnel and Smith visibility for clear coat, tinted glass and metal.
+vec3 eg_finish(vec3 base, vec3 N, vec3 V, vec3 L, vec3 ambient, vec3 sun, vec3 reflection, int finish) {
+    if (dot(N, V) < 0.0) N = -N;
+    float nv = max(dot(N, V), 0.001), nl = max(dot(N, L), 0.0);
+    vec3 H = normalize(V + L);
+    float nh = max(dot(N, H), 0.0), vh = max(dot(V, H), 0.0);
+    float rough = finish == 2 ? 0.18 : (finish == 3 ? 0.38 : 0.29);
+    float a = rough * rough, a2 = a * a;
+    float denom = nh * nh * (a2 - 1.0) + 1.0;
+    float D = a2 / max(3.141593 * denom * denom, 1e-7);
+    float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.001);
+    vec3 albedo = base * base;
+    vec3 f0 = finish == 3 ? mix(vec3(0.04), albedo, 0.7) : vec3(0.04);
+    vec3 F = f0 + (1.0 - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0);
+    vec3 Fr = f0 + (1.0 - f0) * pow(clamp(1.0 - nv, 0.0, 1.0), 5.0);
+    vec3 diffuse = albedo * (ambient + sun * nl) * (finish == 3 ? 0.45 : 1.0);
+    vec3 spec = sun * nl * F * D * vis;
+    return sqrt(max(vec3(0.0), diffuse * (1.0 - Fr) + reflection * reflection * Fr + spec));
+}
+
+vec3 eg_air(vec3 color, vec3 offset, vec3 L) {
+    float dist = length(offset);
+    float mu = dot(offset, L) / max(dist, 0.001);
+    vec3 T = exp(-dist * vec3(0.00019, 0.00028, 0.00046));
+    vec3 scatter = vec3(0.60, 0.72, 0.89) * (0.8 + 0.2 * mu * mu) + vec3(0.32, 0.28, 0.21) * pow(max(0.0, mu), 12.0);
+    return color * T + scatter * (1.0 - T);
+}
+
 // ---- volumetric clouds
 const float kCloudLo = 350.0, kCloudHi = 950.0;  // slab above the map (metres)
 
@@ -30,18 +64,18 @@ float eg_cloud_density(vec3 p, float t, int octaves) {
     }
     n /= sum;
     float h = (p.y - kCloudLo) / (kCloudHi - kCloudLo);
-    float shape = smoothstep(0.0, 0.2, h) * smoothstep(1.0, 0.5, h);  // flat-ish bases, rounded tops
+    float shape = smoothstep(0.0, 0.2, h) * (1.0 - smoothstep(0.5, 1.0, h));
     return clamp((n - mix(1.0, 0.55, shape)) * 6.0, 0.0, 1.0);
 }
 
 // Premultiplied cloud colour (rgb) and opacity (a) along the view ray eye + s * dir. frag: gl_FragCoord.xy
 // (step jitter against banding).
-vec4 eg_clouds(vec3 eye, vec3 dir, vec3 toLight, vec3 amb, vec3 dif, vec3 horizon, float t, vec2 frag) {
+vec4 eg_clouds(vec3 eye, vec3 dir, vec3 toLight, vec3 amb, vec3 dif, vec3 horizon, float t, vec2 frag, bool ultra) {
     if (dir.y < 0.01) return vec4(0.0);
     float s0 = max((kCloudLo - eye.y) / dir.y, 0.0), s1 = (kCloudHi - eye.y) / dir.y;
     if (s1 <= s0) return vec4(0.0);
     s1 = min(s1, s0 + 4000.0);
-    const int kSteps = 28;
+    int kSteps = ultra ? 28 : 16;
     const float kSigma = 0.012;  // extinction per metre at density 1
     float ds = (s1 - s0) / float(kSteps);
     float jitter = fract(52.9829189 * fract(dot(frag, vec2(0.06711056, 0.00583715))));
@@ -52,10 +86,12 @@ vec4 eg_clouds(vec3 eye, vec3 dir, vec3 toLight, vec3 amb, vec3 dif, vec3 horizo
     vec3 col = vec3(0.0);
     for (int i = 0; i < kSteps; ++i) {
         vec3 p = eye + dir * (s0 + (float(i) + jitter) * ds);
-        float d = eg_cloud_density(p, t, 4);
+        float d = eg_cloud_density(p, t, ultra ? 4 : 3);
         if (d <= 0.001) continue;
-        float od = 0.0;  // optical depth toward the sun, three samples
-        for (int j = 0; j < 3; ++j) od += eg_cloud_density(p + toLight * (35.0 + 70.0 * float(j)), t, 2) * 70.0;
+        float od = 0.0;
+        int taps = ultra ? 3 : 2;
+        float stepSize = 210.0 / float(taps);
+        for (int j = 0; j < taps; ++j) od += eg_cloud_density(p + toLight * (0.5 + float(j)) * stepSize, t, 2) * stepSize;
         float h = clamp((p.y - kCloudLo) / (kCloudHi - kCloudLo), 0.0, 1.0);
         vec3 ambient = mix(horizon * 0.6, vec3(0.9, 0.92, 0.96), 0.3 + 0.6 * h) * amb * 1.3;
         // Two-lobe transmittance toward the sun approximates multiple scattering (clouds stay bright inside).

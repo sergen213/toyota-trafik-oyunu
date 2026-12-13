@@ -3,6 +3,7 @@
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNrm;
 layout(location = 2) in vec2 aUv;
+layout(location = 3) in vec3 aPreviousPos;
 layout(location = 0) out vec3 vNrm;
 layout(location = 1) out vec2 vUv;
 layout(location = 2) out float vDist;
@@ -18,7 +19,7 @@ void main() {
     vUv = pc.uvx.xy + aUv * pc.uvx.zw;
     vWorld = w.xyz;
     vCur = c.vp * w;
-    vPrev = c.prevVp * (pc.prevModel * vec4(aPos, 1.0));
+    vPrev = c.prevVp * (pc.prevModel * vec4(aPreviousPos, 1.0));
     gl_Position = c.proj * e;
     gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;  // GL depth range -> Vulkan 0..1
 }

@@ -225,7 +225,10 @@ void Fsr3Upscaler::interpolate(const Interpolation& in) {
     const auto source=resource(in.source,L"TTO_InterpolationSource");
     FfxOpticalflowDispatchDescription flow{};
     flow.commandList=ffxGetCommandListVK(in.command);flow.color=source;flow.opticalFlowVector=vector;flow.opticalFlowSCD=scene_change;
-    flow.reset=in.reset;flow.backbufferTransferFunction=FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+    const bool hdr=in.source.format==VK_FORMAT_R16G16B16A16_SFLOAT;
+    const auto transfer=hdr?FFX_BACKBUFFER_TRANSFER_FUNCTION_SCRGB:FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+    flow.reset=in.reset;flow.backbufferTransferFunction=transfer;
+    if(hdr)flow.minMaxLuminance={0.f,1000.f};
     check(ffxOpticalflowContextDispatch(&c.flow,&flow),"optical flow dispatch");
     // Same parameters the SDK's FSR3 component passes when its upscaler produced the dilated inputs (ffx_fsr3.cpp).
     FfxFrameInterpolationDispatchDescription fi{};
@@ -235,7 +238,8 @@ void Fsr3Upscaler::interpolate(const Interpolation& in) {
     fi.opticalFlowVector=vector;fi.opticalFlowSceneChangeDetection=scene_change;fi.opticalFlowBlockSize=8;
     fi.opticalFlowScale={1.f/float(display_.width),1.f/float(display_.height)};
     fi.cameraNear=in.near_plane;fi.cameraFar=in.far_plane;fi.cameraFovAngleVertical=in.fov_y;fi.viewSpaceToMetersFactor=1.f;
-    fi.frameTimeDelta=in.frame_ms;fi.reset=in.reset;fi.backBufferTransferFunction=FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+    fi.frameTimeDelta=in.frame_ms;fi.reset=in.reset;fi.backBufferTransferFunction=transfer;
+    if(hdr)fi.minMaxLuminance[1]=flow.minMaxLuminance.y;
     fi.frameID=in.frame;
     fi.dilatedDepth=c.backend().fpGetResource(&c.backend(),c.shared[0]);
     fi.dilatedMotionVectors=c.backend().fpGetResource(&c.backend(),c.shared[1]);

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 — 2026-12-13
+
+- Jolt driving, a fixed gameplay clock, smooth high-refresh camera and wheel motion, and widescreen views.
+- Restored road collision meshes, pedestrian crossings, introductory cabin view and vehicle audio.
+- New graphics presets, controller calibration, input recording, driving telemetry and in-game self-tests.
+- Safer installation and driver saves. Requires original game data. See [validation limits](docs/PARITY.md).
+
 ## 0.2.7 — 2026-10-28
 
 - Launcher: new Updates tab. It checks the latest GitHub release at startup (checkbox, on by default) or on

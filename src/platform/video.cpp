@@ -22,7 +22,7 @@ struct Video::Impl {
     AVFrame* frame = nullptr;
     AVPacket* pkt = nullptr;
     int vstream = -1, astream = -1;
-    double lastPts = -1, tb = 0, start = 0;
+    double lastPts = -1, requested = -1, tb = 0, start = 0;
     bool eof = false;
     std::filesystem::path path;
 
@@ -34,7 +34,7 @@ struct Video::Impl {
         av_packet_free(&pkt);
         avformat_close_input(&fmt);
         vstream = astream = -1;
-        lastPts = -1;
+        lastPts = requested = -1;
         eof = false;
     }
 
@@ -103,12 +103,20 @@ int Video::width() const { return d_->vdec ? d_->vdec->width : 0; }
 int Video::height() const { return d_->vdec ? d_->vdec->height : 0; }
 double Video::duration() const { return d_->fmt && d_->fmt->duration > 0 ? static_cast<double>(d_->fmt->duration) / AV_TIME_BASE : 0; }
 
+double Video::frame_rate() const {
+    if (!is_open()) return 0;
+    const auto rate = d_->fmt->streams[d_->vstream]->avg_frame_rate;
+    return rate.den ? av_q2d(rate) : 0;
+}
+
 bool Video::frame_at(double t, Image& out) {
     if (!is_open()) return false;
-    if (t + 0.02 < d_->lastPts) {  // rewind
+    // The decoder can lead playback by a full frame without a seek.
+    if (t < d_->requested) {
         const auto p = d_->path;
-        if (!d_->open(p)) return false;
+        if (!open(p)) return false;
     }
+    d_->requested = t;
     bool got = false;
     while (d_->lastPts < t) {
         if (!d_->next()) break;

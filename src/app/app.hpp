@@ -2,6 +2,7 @@
 #include <SDL3/SDL.h>
 
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -17,6 +18,7 @@
 #include "data/userdata.hpp"
 #include "data/vdd.hpp"
 #include "formats/dfm.hpp"
+#include "game/clock.hpp"
 #include "game/quiz.hpp"
 #include "game/traffic.hpp"
 #include "platform/audio.hpp"
@@ -27,6 +29,15 @@
 namespace tto {
 
 struct Options {
+    Backend backend = defaultBackend;
+    int physicsHz = defaultPhysicsHz, fps = -1; // -1 vsync, 0 uncapped
+    bool ultra = false, rumble = false;
+    float deadZone = 0, sensitivity = 1;
+    int steeringAxis = 0, throttleAxis = 1, brakeAxis = -1;
+    SDL_Keycode handbrakeKey = SDLK_LSHIFT;
+    std::map<SDL_Keycode, SDL_Keycode> bindings;
+    std::filesystem::path selfTest, telemetry, record, replay;
+    VehicleTuning tuning;
     std::filesystem::path gameDir;  // original install (contains TrafikOyunu.exe)
     std::filesystem::path dataDir;  // this project's data/ (maps.json)
     std::filesystem::path saveDir;  // where UserData.dat is kept (default: XDG data home)
@@ -55,6 +66,12 @@ public:
 private:
     // ---- lifecycle (app.cpp)
     bool init();
+    int self_test();
+    TickClock ticks_;
+    DriveInput replay_input(DriveInput input);
+    void write_telemetry(double tickMs);
+    std::ofstream telemetry_, record_;
+    std::ifstream replay_;
     void frame(double dt);
     void handle(const SDL_Event& e);
     void present();
@@ -136,7 +153,7 @@ private:
     // Cutscene (TFormOyun+0x214): the video plays while its queued speech clips play (TimerUyari 0x50a7e4).
     bool cutscene_ = false;
     std::vector<std::pair<std::string, std::string>> cutClips_;
-    void start_cutscene(int firstK, const std::string& speechDir, char speechPrefix);
+    void start_cutscene(int firstK);
 
     // ---- script (app.cpp)
     void load_script();
@@ -173,6 +190,7 @@ private:
     std::optional<Profile> profile_;
     int needCorrect_ = 8;
     bool licenceThisRun_ = false;
+    bool demo_ = false;
     int perMap_[5] = {};
     void save_profile();
 
@@ -184,7 +202,7 @@ private:
     int formAge_ = 12, formFocus_ = 0;
     std::string formMsg_;
     std::optional<LicenceQuiz> quiz_;
-    bool quizFailedShown_ = false;
+    int schoolBus_ = 0, driverTop_ = 0;
     std::string modal_, modalCaption_;
     float helpScroll_ = 0;
     bool popupOpen_ = false;
@@ -193,9 +211,10 @@ private:
     struct DecoCar {
         int img = 0;
         float x = 0;
+        int dx = 0;
     };
     std::vector<DecoCar> deco_;
-    double nextDeco_ = 0;
+    int introTick_ = 0;
 
     // ---- game state
     int mapIndex_ = 0;
@@ -204,6 +223,7 @@ private:
     double loadingUntil_ = 0;
     int loadingMap_ = 0;
     bool started_ = false;
+    bool greeting_ = false;
     double startDelay_ = 0;
     double timeLimit_ = 240;
     int required_ = 150;
@@ -233,12 +253,13 @@ private:
     int autoFrom_ = -1, autoTo_ = -1;
     void autodrive_step();
     bool resumeAfterSpeech_ = false, menuAfterSpeech_ = false;
-    std::unique_ptr<Audio::Voice> engine_, radio_, siren_, trainSnd_, bell_, water_;
-    int sirenCar_ = -1, lastYieldSnd_ = 0;
+    std::array<std::unique_ptr<Audio::Voice>, 16> engines_;
+    std::unique_ptr<Audio::Voice> radio_, trainSnd_, bell_, water_;
+    int lastYieldSnd_ = 0;
     float radioGain_ = 0.4f;
     int radioTrack_ = 0;
     std::vector<std::string> playlist_;
-    int lastCrash_ = 0, lastHorn_ = 0;
+    std::unique_ptr<Audio::Voice> crash_;
     bool menuMode_ = false;
     // Joystick mode ('j', TJoystick 0x4fc6cc): axes in percent, button 1 brake, button 2 pause.
     SDL_Joystick* joy_ = nullptr;

@@ -113,7 +113,7 @@ std::vector<MapData> load_maps(const std::filesystem::path& path) {
             d.meshes.push_back(mm);
         }
         for (const auto& b : m.at("static_boxes"))
-            if (!b.at("size").is_null())  // shortcut: 4 Şehir boxes whose size the emulator did not recover are skipped
+            if (!b.at("size").is_null())  // Şehir 0x501761: position-only anchors, never registered with ODE
                 d.boxes.push_back({v3(b.at("center")), v3(b.at("size")), v3(b.at("facing"))});
         for (const auto& c : m.at("car_placement")) {
             const std::string car = c.at("car");

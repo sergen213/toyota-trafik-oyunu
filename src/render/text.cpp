@@ -1,5 +1,6 @@
 #include "render/text.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <SDL3_ttf/SDL_ttf.h>
 #include <fontconfig/fontconfig.h>
@@ -67,12 +68,22 @@ TTF_Font* TextRenderer::font(Font f) { return fonts_[static_cast<int>(f)]; }
 const Texture* TextRenderer::get(const std::string& s, Font f) {
     if (s.empty()) return nullptr;
     std::string key = std::to_string(static_cast<int>(f)) + '\x1f' + s;
-    if (auto it = cache_.find(key); it != cache_.end()) return &it->second.tex;
-    if (cache_.size() > 512) flush_cache();  // HUD timers create many strings
+    if (auto it = cache_.find(key); it != cache_.end()) {
+        it->second.used = ++use_;
+        return &it->second.tex;
+    }
+    if (cache_.size() >= 512) {
+        auto oldest = std::min_element(cache_.begin(), cache_.end(), [](const auto& a, const auto& b) {
+            return a.second.used < b.second.used;
+        });
+        r_->destroy_texture(oldest->second.tex);
+        cache_.erase(oldest);
+    }
     SDL_Surface* surf = TTF_RenderText_Blended(font(f), s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
     if (!surf) return nullptr;
     SDL_Surface* rgba = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_ABGR8888);
     SDL_DestroySurface(surf);
+    if (!rgba) return nullptr;
     Image img;
     img.w = rgba->w;
     img.h = rgba->h;
@@ -86,7 +97,7 @@ const Texture* TextRenderer::get(const std::string& s, Font f) {
     t.w = img.w;
     t.h = img.h;
     t.hasAlpha = true;
-    return &(cache_[key] = Entry{t}).tex;
+    return &cache_.emplace(std::move(key), Entry{t, ++use_}).first->second.tex;
 }
 
 void TextRenderer::draw(const std::string& s, float x, float y, Font f, glm::vec4 color, int align) {
@@ -104,8 +115,8 @@ void TextRenderer::draw_shadowed(const std::string& s, float x, float y, Font f,
 }
 
 float TextRenderer::width(const std::string& s, Font f) {
-    const Texture* t = get(s, f);
-    return t ? static_cast<float>(t->w) : 0.0f;
+    int width = 0;
+    return !s.empty() && TTF_GetStringSize(font(f), s.c_str(), s.size(), &width, nullptr) ? static_cast<float>(width) : 0.0f;
 }
 
 std::vector<std::string> TextRenderer::wrap(const std::string& s, Font f, float maxW) {

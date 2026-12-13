@@ -16,7 +16,7 @@ Linux. All text is CP1254 (Turkish ANSI) and is converted with `cp1254_to_utf8`.
 | JPEG / BMP / GIF | textures, menu art | `stb_image` (`src/render/image.cpp`) | covered by runtime loading |
 | WAV (PCM 16-bit, 44.1/22.05 kHz) | `sesler/**`, `Arabalar/**/korna.wav`, engine loops | SDL3 `SDL_LoadWAV` (`src/platform/audio.cpp`) | runtime |
 | MP3 (MPEG-1/2 layer III) | music (`sesler/*.mp3`, `playlist.m3u`) | libmpg123 (`src/platform/audio.cpp`) | runtime |
-| AVI (Indeo 4.1) / MPEG-1 `.mpg` | `Video/` intro and car clips | not played natively (see ROADMAP) | — |
+| AVI (Indeo 4.1) / MPEG-1 `.mpg` | `Video/` intro and car clips | FFmpeg (`src/platform/video.cpp`) | runtime |
 | `.skin` / `.md3` | `Arabalar/Teker/` | not parsed: wheel meshes used by the native game are `Arabalar/Teker/teker1..6.3DS`; the `.md3`/`.skin` pair appears to be an unused leftover (no reference found by `strings`; [L]) | — |
 | `.sfk` | `sesler/ikinci_etabi_gecme/` | Sound Forge peak caches, not game data | — |
 

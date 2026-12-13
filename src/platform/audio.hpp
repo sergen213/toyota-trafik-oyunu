@@ -24,6 +24,7 @@ public:
         void set_pitch(float ratio);  // 1.0 = original speed
         void stop();
         bool playing() const;
+        int queued_bytes() const { return s ? SDL_GetAudioStreamQueued(s) : -1; }
 
     private:
         friend class Audio;

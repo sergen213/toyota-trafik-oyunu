@@ -17,7 +17,7 @@ App::~App() {
     scene_.reset();
     sim_.reset();
     music_.reset();
-    engine_.reset();
+    engines_ = {};
     radio_.reset();
     if (r_) {
         text_.shutdown();
@@ -57,8 +57,14 @@ bool App::init() {
     userDataPath_ = save / "UserData.dat";
     try {
         if (std::filesystem::exists(userDataPath_)) profiles_ = parse_profiles(read_file(userDataPath_));
-        else if (auto orig = fs_->find("Data\\UserData.dat")) profiles_ = parse_profiles(read_file(*orig));
+        else if (opt_.selfTest.empty()) {
+            if (auto orig = fs_->find("Data\\UserData.dat")) profiles_ = parse_profiles(read_file(*orig));
+        }
     } catch (const std::exception& e) {
+        if (std::filesystem::exists(userDataPath_)) {
+            log_error("cannot read {}: {}", userDataPath_.string(), e.what());
+            return false;
+        }
         log_warn("profiles ignored: {}", e.what());
     }
 
@@ -73,7 +79,7 @@ bool App::init() {
     if (opt_.renderer != "gl") {
         win_ = SDL_CreateWindow(title, opt_.width, opt_.height, base | SDL_WINDOW_VULKAN);
         std::string err;
-        if (win_) r_ = make_vk_renderer(win_, !opt_.fixedStep, &err);
+        if (win_) r_ = make_vk_renderer(win_, !opt_.fixedStep && opt_.fps < 0, &err);
         if (!r_) {
             log_warn("Vulkan renderer unavailable: {}", err.empty() ? SDL_GetError() : err);
             if (win_) SDL_DestroyWindow(win_);
@@ -98,12 +104,13 @@ bool App::init() {
             log_error("OpenGL 3.3 window: {}", SDL_GetError());
             return false;
         }
-        SDL_GL_SetSwapInterval(opt_.fixedStep ? 0 : 1);
-        r_ = make_gl_renderer();
+        SDL_GL_SetSwapInterval(opt_.fixedStep || opt_.fps >= 0 ? 0 : 1);
+        r_ = make_gl_renderer(win_);
         if (!r_) return false;
     }
     if (r_->ray_tracing_supported()) r_->set_ray_tracing(opt_.rayTracing);
     r_->set_enhanced(opt_.enhanced);
+    r_->set_ultra(opt_.ultra);
     if (opt_.frameGen && opt_.fsr < 0) opt_.fsr = 1;
     if (r_->upscaler_supported()) r_->set_upscaler(opt_.fsr);
     else if (opt_.fsr >= 0) log_warn("FSR 3.1.4 needs the Vulkan renderer on a capable GPU; upscaling stays off");
@@ -130,7 +137,6 @@ double App::speech(const std::string& dir, const std::string& file) {
     if (!p) return 0;
     const Audio::Clip* c = audio_.load(*p);
     if (!c) {
-        // No audio device: estimate WAV length from the file size so timing stays the same.
         // No audio device: take the length from the WAV header so timing stays the same.
         try {
             const auto d = read_file(*p);
@@ -168,6 +174,7 @@ bool App::start_movie(const std::string& winPath, bool withAudio) {
     movie_.t = 0;
     movie_.active = true;
     if (withAudio && audio_.enabled()) {
+        if (music_) music_->set_gain(0.15f);
         const auto pcm = movie_.video.audio_s16(44100);
         if (!pcm.empty()) movie_.audio = audio_.start(audio_.from_pcm(p->string() + "#audio", 44100, 2, pcm), 1.0f);
     }
@@ -183,6 +190,7 @@ void App::movie_tick(double dt) {
 }
 
 void App::stop_movie() {
+    if (movie_.active && music_) music_->set_gain(0.6f);
     movie_.audio.reset();
     if (movie_.tex.id) r_->destroy_texture(movie_.tex);
     movie_.video.close();
@@ -215,6 +223,10 @@ glm::vec2 App::to_logical(float x, float y) const {
 }
 
 void App::handle(const SDL_Event& e) {
+    auto mapped = [&](SDL_Keycode key) {
+        auto it = opt_.bindings.find(key);
+        return it == opt_.bindings.end() ? key : it->second;
+    };
     switch (e.type) {
         case SDL_EVENT_QUIT: quit_ = true; break;
         case SDL_EVENT_MOUSE_MOTION: mouse_ = to_logical(e.motion.x, e.motion.y); break;
@@ -254,17 +266,24 @@ void App::handle(const SDL_Event& e) {
                 log_info("ray-traced shadows {}", r_->ray_tracing() ? "on" : "off");
                 if (sim_) sim_->rules().notice(r_->ray_tracing() ? "Işın izlemeli gölgeler açık" : "Işın izlemeli gölgeler kapalı", sim_->wall());
             } else if (screen_ == Screen::Game) {
-                if (!e.key.repeat) game_key(e.key.key, true);
+                if (!e.key.repeat) game_key(mapped(e.key.key), true);
             } else {
                 menu_key(e.key.key);
             }
             break;
         case SDL_EVENT_KEY_UP:
-            if (screen_ == Screen::Game) game_key(e.key.key, false);
+            if (screen_ == Screen::Game) game_key(mapped(e.key.key), false);
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            std::fill(std::begin(keys_), std::end(keys_), false);
             break;
         case SDL_EVENT_JOYSTICK_ADDED:
             if (!joy_) {
                 joy_ = SDL_OpenJoystick(e.jdevice.which);
+                if (joy_ && SDL_GetNumJoystickAxes(joy_) < 2) {
+                    SDL_CloseJoystick(joy_);
+                    joy_ = nullptr;
+                }
                 if (joy_) log_info("joystick: {}", SDL_GetJoystickName(joy_));
             }
             break;
@@ -276,7 +295,8 @@ void App::handle(const SDL_Event& e) {
             break;
         case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
             // OnJoystickButtonChange (0x530cc0) feeds the KeyDown handler: button 2 toggles pause.
-            if (screen_ == Screen::Game && joyMode_ && e.jbutton.button == 1) game_key(SDLK_SPACE, true), game_key(SDLK_SPACE, false);
+            if (screen_ == Screen::Game && joyMode_ && joy_ && e.jbutton.which == SDL_GetJoystickID(joy_) && e.jbutton.button == 1)
+                game_key(SDLK_SPACE, true), game_key(SDLK_SPACE, false);
             break;
         case SDL_EVENT_TEXT_INPUT:
             if (screen_ != Screen::Game) menu_text(e.text.text);
@@ -290,7 +310,18 @@ void App::frame(double dt) {
     audio_.update();
     movie_tick(dt);
     if (movie_.active && screen_ != Screen::Game && screen_ != Screen::Loading && movie_.t > movie_.video.duration() + 0.1) stop_movie();
-    if (screen_ == Screen::Game) game_update(dt);
+    if (screen_ == Screen::Game) {
+        ticks_.advance(dt, [&] {
+            if (screen_ != Screen::Game) return;
+            scene_->snapshot(*sim_);
+            const auto start = telemetry_.is_open() ? SDL_GetTicksNS() : 0;
+            game_update(TickClock::step);
+            if (telemetry_.is_open() && sim_) write_telemetry((SDL_GetTicksNS() - start) * 1e-6);
+        });
+        if (scene_) scene_->interpolate(opt_.fixedStep || sim_->paused() ? 1.f : ticks_.alpha());
+    } else {
+        ticks_ = {};
+    }
     SDL_GetWindowSizeInPixels(win_, &w_, &h_);
     r_->begin_window(w_, h_);
     if (screen_ == Screen::Game || screen_ == Screen::Loading) {
@@ -304,7 +335,18 @@ void App::frame(double dt) {
 
 int App::run() {
     if (!init()) return 1;
-    std::uint64_t last = SDL_GetTicksNS();
+    if (!opt_.selfTest.empty()) return self_test();
+    if (!opt_.record.empty()) record_.open(opt_.record, std::ios::noreplace);
+    if (!opt_.replay.empty()) replay_.open(opt_.replay);
+    if (!opt_.telemetry.empty()) telemetry_.open(opt_.telemetry, std::ios::noreplace);
+    if (!record_ || !replay_ || !telemetry_) {
+        log_error("cannot open replay or create new recording/telemetry file");
+        return 2;
+    }
+    std::uint64_t last = SDL_GetTicksNS(), deadline = last;
+    const auto interval = opt_.fps > 0 ? 1'000'000'000ULL / opt_.fps : 0;
+    auto sampleStart = last;
+    auto sample = r_->stats();
     while (!quit_) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) handle(e);
@@ -316,8 +358,40 @@ int App::run() {
         if (!steps_.empty()) run_script(dt);
         frame(dt);
         r_->end_window();
-        if (gl_) SDL_GL_SwapWindow(win_);
+        if (!opt_.script.empty() || telemetry_.is_open()) {
+            const auto& stats = r_->stats();
+            if (screen_ != Screen::Game || now - sampleStart >= 1'000'000'000) {
+                if (screen_ == Screen::Game) {
+                    const double seconds = (now - sampleStart) * 1e-9;
+                    const auto gpuFrames = stats.gpuSamples - sample.gpuSamples;
+                    log_info("{}x{} rendered {}x{}: native {:.1f} fps generated {:.1f} fps, GPU {}",
+                             stats.sceneWidth, stats.sceneHeight, stats.renderWidth, stats.renderHeight,
+                             (stats.nativePresented - sample.nativePresented) / seconds,
+                             (stats.generatedPresented - sample.generatedPresented) / seconds,
+                             gpuFrames ? std::format("{:.3f} ms", (stats.gpuTotalMs - sample.gpuTotalMs) / gpuFrames) : "n/a");
+                }
+                sample = stats;
+                sampleStart = now;
+            }
+        }
+        if (interval) {
+            deadline += interval;
+            const auto end = SDL_GetTicksNS();
+            if (end < deadline) SDL_DelayPrecise(deadline - end);
+            else if (end - deadline > interval) deadline = end;
+        }
     }
+    if (!opt_.script.empty() && opt_.frameGen && !r_->stats().generatedPresented) {
+        log_error("requested frame generation did not present any generated frames");
+        return 3;
+    }
+    if (replay_.is_open() && (replay_ >> std::ws).peek() != std::char_traits<char>::eof()) {
+        log_error("unconsumed driving inputs at end of replay");
+        return 3;
+    }
+    if (record_.is_open()) record_.close();
+    if (telemetry_.is_open()) telemetry_.close();
+    if (!record_ || !telemetry_) return 2;
     return exitCode_;
 }
 
@@ -371,7 +445,9 @@ void App::run_script(double) {
     auto view_shot = [&](glm::vec3 eye, glm::vec3 at, const std::string& name) {
         frame(0);
         scene_->look_at(eye, at);
-        scene_->draw(*sim_, vw_, vh_, std::nullopt);
+        r_->set_viewport(0, vy_, w_, vh_);
+        scene_->draw(*sim_, w_, vh_, std::nullopt);
+        r_->set_viewport(vx_, vy_, vw_, vh_);
         screenshot(name);
     };
     auto cond = [&](const std::string& c) -> bool {
@@ -558,18 +634,12 @@ void App::screenshot(const std::string& name) {
     Image full = r_->read_pixels(w_, h_);
     if (full.rgba.size() < static_cast<std::size_t>(w_) * h_ * 4) {
         log_error("screenshot {}: no frame to read", name);
+        exitCode_ = 3;
+        quit_ = true;
         return;
     }
-    Image img;
-    img.w = vw_;
-    img.h = vh_;
-    img.rgba.resize(static_cast<std::size_t>(vw_) * vh_ * 4);
-    const int top = h_ - vy_ - vh_;
-    for (int y = 0; y < vh_; ++y)
-        std::copy_n(full.rgba.data() + (static_cast<std::size_t>(top + y) * w_ + vx_) * 4, static_cast<std::size_t>(vw_) * 4,
-                    img.rgba.data() + static_cast<std::size_t>(y) * vw_ * 4);
     const auto p = opt_.shotDir / (name + ".png");
-    save_png(p, img);
+    save_png(p, full);
     log_info("screenshot {}", p.string());
 }
 

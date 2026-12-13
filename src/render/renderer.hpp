@@ -6,6 +6,7 @@
 #include <glm/glm.hpp>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -34,6 +35,8 @@ struct GpuMesh {
         float alpha = 1.0f;
         bool tintable = false;  // true for SMD "null.bmp" body faces (vehicle paint) or chosen cloth textures
         bool water = false;     // "deniz.jpg" sea surface: animated water shading
+        bool lamp = false;      // Toyota lens submesh, brightness selected by the scene
+        enum Finish : std::uint8_t { Matte, Paint, Glass, Alloy } finish = Matte;
         float relief = 0.0f;    // enhanced graphics: parallax depth in texels, height from luminance (< 0: dark = high)
         std::string texName;    // lower-case texture file name from the source mesh
     };
@@ -67,6 +70,15 @@ struct DrawOpts {
     std::uint64_t id = 0;                // stable id of a moving object (FSR motion vectors); 0 = static
 };
 
+struct RenderStats {
+    // Successful presentation requests, not monitor scanouts. Upscaled frames are a subset of native.
+    std::uint64_t nativePresented = 0, generatedPresented = 0, upscaledPresented = 0;
+    std::uint64_t gpuSamples = 0;
+    double gpuMs = 0, gpuTotalMs = 0;  // latest completed GPU frame and cumulative time, not CPU wall time
+    int sceneWidth = 0, sceneHeight = 0, renderWidth = 0, renderHeight = 0;
+    bool hdr = false;  // extended linear sRGB presentation
+};
+
 // Immediate-mode renderer used by the game: OpenGL 3.3 or Vulkan (with optional
 // ray-query shadows). The API mirrors what the original GLScene scene needed.
 class Renderer {
@@ -75,6 +87,7 @@ public:
     virtual ~Renderer() = default;
     virtual const char* name() const = 0;
     virtual std::string device() const = 0;
+    const RenderStats& stats() const { return stats_; }
     virtual void shutdown() = 0;
 
     // ---- resources
@@ -85,7 +98,7 @@ public:
     virtual void destroy_texture(Texture& t) = 0;
     GpuMesh upload(const Mesh& m, const glm::mat4& bake, const TextureResolver& res);
     // Several poses of one mesh (identical topology/materials) in one buffer.
-    GpuMesh upload_frames(const std::vector<Mesh>& frames, const glm::mat4& bake, const TextureResolver& res);
+    GpuMesh upload_frames(std::span<const Mesh> frames, const glm::mat4& bake, const TextureResolver& res);
     virtual void destroy(GpuMesh& m) = 0;
 
     // ---- frame
@@ -94,13 +107,18 @@ public:
     // Letterbox: begin_frame/begin_2d draw into a w x h viewport at this window offset.
     void set_viewport(int x, int y, int w, int h) { vpx_ = x; vpy_ = y; vpw_ = w; vph_ = h; }
     virtual void begin_frame(int w, int h, const glm::vec3& clear) = 0;
-    void set_camera(const glm::mat4& view, const glm::mat4& proj) { view_ = view; proj_ = proj; }
-    void set_light(const Light& l) { light_ = l; }
-    void set_fog(const Fog& f) { fog_ = f; }
-    void set_time(float seconds) { time_ = seconds; }  // animation clock for water and clouds
-    // Native extra (not in the original): volumetric clouds over the skybox and parallax relief on
-    // Draw::relief surfaces. Off renders exactly the original look.
-    void set_enhanced(bool on) { enhanced_ = on; }
+    void set_camera(const glm::mat4& view, const glm::mat4& proj) {
+        view_ = view;
+        proj_ = proj;
+        vp_ = proj * view;
+        cameraDirty_ = true;
+    }
+    void set_light(const Light& l) { light_ = l; cameraDirty_ = true; }
+    void set_fog(const Fog& f) { fog_ = f; cameraDirty_ = true; }
+    void set_time(float seconds) { time_ = seconds; cameraDirty_ = true; }
+    // Native additions, independent of the ray-tracing and FSR switches.
+    void set_enhanced(bool on) { enhanced_ = on; cameraDirty_ = true; }
+    void set_ultra(bool on) { ultra_ = on; cameraDirty_ = true; }
     bool enhanced() const { return enhanced_; }
     // Skybox: six textures in order +X(Dogu) -X(Bati) +Y(Ust) -Y(Alt) +Z(Guney) -Z(Kuzey).
     virtual void draw_sky(const std::array<const Texture*, 6>& faces) = 0;
@@ -116,6 +134,8 @@ public:
     }
     // 2D (pixel coordinates, origin top-left).
     virtual void begin_2d(int w, int h) = 0;
+    virtual void set_clip(int x, int y, int w, int h) = 0;
+    virtual void reset_clip() = 0;
     virtual void quad(float x, float y, float w, float h, const Texture* t, glm::vec4 color = glm::vec4(1),
                       glm::vec4 uv = {0, 0, 1, 1}) = 0;
     // Whole window, RGBA top-down (call after drawing, before end_window).
@@ -138,13 +158,28 @@ protected:
     virtual Texture backend_texture(const Image& img, bool mipRepeat) = 0;
     // 8 floats per vertex; `g` (draws filled, handle unset) lets ray-traced backends build a BLAS.
     virtual std::uint32_t backend_vertices(const std::vector<float>& v, const GpuMesh& g) = 0;
+    bool visible(const GpuMesh& mesh, const glm::mat4& model) const;
+    void gpu_sample(double ms) {
+        stats_.gpuMs = ms;
+        stats_.gpuTotalMs += ms;
+        ++stats_.gpuSamples;
+    }
+    glm::ivec4 clip_pixels(int x, int y, int w, int h) const {
+        auto px = [&](int value, int span, int logical) {
+            return glm::clamp(static_cast<int>(glm::round(static_cast<float>(span) * value / logical)), 0, span);
+        };
+        const int l = px(x, vpw_, logicalW_), t = px(y, vph_, logicalH_);
+        return {l, t, glm::max(0, px(x + w, vpw_, logicalW_) - l), glm::max(0, px(y + h, vph_, logicalH_) - t)};
+    }
+    int logicalW_ = 1, logicalH_ = 1;
+    RenderStats stats_;
     Texture white_;
     int vpx_ = 0, vpy_ = 0, vpw_ = 1, vph_ = 1;
-    glm::mat4 view_{1}, proj_{1};
+    glm::mat4 view_{1}, proj_{1}, vp_{1};
     Light light_;
     Fog fog_;
     float time_ = 0.0f;
-    bool enhanced_ = true;
+    bool enhanced_ = true, ultra_ = false, cameraDirty_ = true;
     std::unordered_map<std::string, Texture> cache_;
 };
 
@@ -154,7 +189,7 @@ std::vector<std::uint8_t> flip_rows(const Image& img);
 
 // The GL backend needs a current GL 3.3 core context; the Vulkan backend creates its
 // own device/swapchain on a window created with SDL_WINDOW_VULKAN.
-std::unique_ptr<Renderer> make_gl_renderer();
+std::unique_ptr<Renderer> make_gl_renderer(SDL_Window* win);
 std::unique_ptr<Renderer> make_vk_renderer(SDL_Window* win, bool vsync, std::string* error);
 
 }  // namespace tto

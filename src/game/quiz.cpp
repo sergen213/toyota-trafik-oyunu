@@ -45,8 +45,7 @@ int LicenceQuiz::answer(int line) {
 }
 
 void LicenceQuiz::restart_round() {
-    // Original quirk: counters reset but the failed round's last question stays
-    // on screen and is answerable without counting as asked.
+    if (state_ != State::Failed) return;
     asked_ = 0;
     correct_ = 0;
     state_ = State::Asking;

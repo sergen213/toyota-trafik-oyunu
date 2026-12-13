@@ -11,7 +11,14 @@ sudo pacman -S --needed base-devel cmake ninja git sdl3 sdl3_ttf glew glm mpg123
 
 ODE is not packaged with trimesh support on Arch. CMake therefore uses the system `ode` when pkg-config finds it,
 and otherwise builds the pinned source tarball `third_party/ode-0.16.6.tar.gz` (SHA-256 checked, BSD licence).
-No network access is needed.
+CMake fetches Jolt Physics 5.3.0 with SHA-256 verification. For an offline build, pass
+`-DFETCHCONTENT_SOURCE_DIR_JOLT=/absolute/path/to/JoltPhysics-5.3.0` pointing at an unpacked, verified source tree.
+Jolt is the default. `-DTTO_WITH_ODE=OFF` removes the comparison solver (default for fresh non-test builds).
+`scripts/package_release.sh --linux-only <version>` produces just the Jolt-only AppImage and its checksum.
+The current Arch package needs x86-64, glibc 2.44 or newer (including libm), desktop OpenGL/GLVND,
+the Vulkan loader and system fonts. Ubuntu 26.04 and Fedora 44 have an older libm than the bundled FFmpeg
+requires. Use a native source build on older distributions. No original assets are bundled.
+CMake selects C++26 when the compiler advertises it, otherwise C++23.
 
 ## Build
 

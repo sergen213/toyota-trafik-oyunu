@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <numbers>
 
 #include "app/app.hpp"
 #include "core/log.hpp"
@@ -13,6 +14,10 @@ constexpr glm::vec4 kHud{0, 1, 0.498f, 1};
 constexpr glm::vec4 kYellow{1, 1, 0, 1};
 constexpr glm::vec4 kRapor{0.439f, 0.859f, 0.576f, 1};
 constexpr float kLine = 20;
+
+bool logo_enabled(const VddNode& cfg) {
+    return cfg.number("Logo").value_or(1) != 0 && to_lower_ascii(cfg.text("Logo")) != "false";
+}
 
 // WrapText(s, 60): break at the last space before column 60.
 std::vector<std::string> wrap60(const std::string& s) {
@@ -42,9 +47,21 @@ std::vector<std::string> wrap60(const std::string& s) {
 int App::session_total() const { return perMap_[1] + perMap_[2] + perMap_[3] + perMap_[4]; }
 
 void App::start_map(int index) {
-    mapIndex_ = index;
-    loadingMap_ = index;
     const MapData& m = maps_.at(static_cast<std::size_t>(index - 1));
+    if (sim_) schoolBus_ = sim_->rules().schoolBus;
+    else started_ = false;
+    if (movie_.active) stop_movie();
+    music_.reset();
+    engines_ = {};
+    crash_.reset();
+    trainSnd_.reset();
+    bell_.reset();
+    water_.reset();
+    cutClips_.clear();
+    cutscene_ = resumeAfterSpeech_ = menuAfterSpeech_ = keyPanel_ = false;
+    autodriveUntil_ = 0;
+    autoFrom_ = autoTo_ = -1;
+    mapIndex_ = loadingMap_ = index;
     timeLimit_ = cfg_.number(m.timeKey).value_or(m.timeDefault);
     required_ = static_cast<int>(cfg_.number(std::format("Ayarlar-Harita{}Puan", index)).value_or(200));
     goto_screen(Screen::Loading);
@@ -60,43 +77,80 @@ void App::load_map(int index) {
     scene_->load_cars(rng_);
     scene_->load_people();
     Sim::Config sc;
+    sc.backend = opt_.backend;
+    sc.physicsHz = opt_.physicsHz;
+    sc.tuning = opt_.tuning;
     sc.seed = static_cast<unsigned>(rng_());
     sc.pedColors = scene_->people_colors();
-    sim_ = std::make_unique<Sim>(m, scene_->car_params(), scene_->car_colors(rng_), sc);
-    scene_->set_camera_mode(1);  // observed first view under Wine is the chase camera ([RT], DRIVING.md §6 check 1)
+    if (const auto limit = cfg_.number("Ayarlar-EtkinArabaSayisi"); limit && std::isfinite(*limit))
+        sc.activeCarLimit = static_cast<int>(std::clamp(*limit, 0.0, 16.0));
+    sim_ = std::make_unique<Sim>(m, scene_->car_params(), scene_->car_colors(rng_), std::move(sc));
+    scene_->load_collision(sim_->physics());
+    // Each campaign builder clears its own slot and all subsequent ones. Otoban clears none.
+    for (int stage = index; stage <= 4; ++stage) perMap_[stage] = 0;
+    sim_->rules().schoolBus = schoolBus_;
+    sim_->onHorn = [this](const Car& car) {
+        if (!audio_.enabled()) return;
+        const auto file = cfg_.text(std::format("Arabalar-{}-KornaSes", kVehicleTypes[car.type - 1].key), "Arabalar\\korna.wav");
+        if (auto p = fs_->find(file)) {
+            const float d = glm::length(car.body->position() - scene_->camera_pos());
+            audio_.play(audio_.load(*p), std::pow(10.0f, -std::round(d) / 20.0f));
+        }
+    };
+    greeting_ = !started_;
+    scene_->set_camera_mode(greeting_ ? 3 : 1);
     answeredSigns_.clear();
     panel_ = {};
     arrowSign_.reset();
     reportVisible_ = false;
     menuMode_ = false;
-    started_ = false;
+    if (!started_) sim_->set_paused(true);
     startDelay_ = 0;
     gameTime_ = 0;
     speechUntil_ = 0;
     pendingFile_.clear();
     showF1_ = showF2_ = false;
     showF3_ = true;
-    lastCrash_ = lastHorn_ = 0;
+    lastYieldSnd_ = 0;
     std::fill(std::begin(keys_), std::end(keys_), false);
-    if (auto p = fs_->find("Arabalar\\motor.wav")) engine_ = audio_.loop(audio_.load(*p), 0.0f);
     log_info("map {} '{}' loaded: limit {} s, required {} points", index, m.name, timeLimit_, required_);
 }
 
 DriveInput App::drive_input() const {
     DriveInput in;
-    const bool frozen = panel_.open || reportVisible_ || gameTime_ < speechUntil_;
+    const bool frozen = !started_ || panel_.open || reportVisible_ || cutscene_ || gameTime_ < speechUntil_;
     if (frozen) return in;
     in.up = keys_[0];
     in.down = keys_[1];
     in.left = keys_[2];
     in.right = keys_[3];
     in.brake = keys_[4];
+    in.handbrake = keys_[5];
     if (joyMode_ && joy_) {
-        auto pct = [&](int axis) { return static_cast<float>(SDL_GetJoystickAxis(joy_, axis)) * 100.0f / 32767.0f; };
+        const int count = SDL_GetNumJoystickAxes(joy_);
+        if (std::max({opt_.steeringAxis, opt_.throttleAxis, opt_.brakeAxis}) >= count) return in;
+        const auto axis = [&](int i) {
+            const int raw = SDL_GetJoystickAxis(joy_, i);
+            return static_cast<float>(raw) / (raw < 0 ? 32768.0f : 32767.0f);
+        };
+        const auto calibrated = [&](float v) {
+            const float magnitude = std::max(0.0f, std::abs(v) - opt_.deadZone) / (1.0f - opt_.deadZone);
+            return std::copysign(magnitude, v);
+        };
         in.joystick = true;
-        in.joyX = pct(0);
-        in.joyY = pct(1);
+        in.joyX = std::round(100 * std::clamp(calibrated(axis(opt_.steeringAxis)) * opt_.sensitivity, -1.0f, 1.0f));
         in.brake = in.brake || SDL_GetJoystickButton(joy_, 0);
+        if (opt_.brakeAxis < 0) {
+            in.joyY = std::round(100 * calibrated(axis(opt_.throttleAxis)));
+        } else {
+            // Separate pedals rest at +32767 and reach full travel at -32768.
+            const auto pedal = [&](int i) { return calibrated((1.0f - axis(i)) * 0.5f); };
+            in.joyY = -std::round(100 * pedal(opt_.throttleAxis));
+            if (!in.brake) {
+                in.brakeAmount = pedal(opt_.brakeAxis);
+                in.brake = in.brakeAmount > 0;
+            }
+        }
     }
     return in;
 }
@@ -104,15 +158,31 @@ DriveInput App::drive_input() const {
 void App::game_update(double dt) {
     if (screen_ == Screen::Loading) return;
     gameTime_ += dt;
+    if (!started_) {
+        startDelay_ += dt;
+        if (startDelay_ > 0.5) {
+            started_ = true;
+            showF2_ = true; // 0x52dfec calls the F2 handler before the introductory narration.
+            const double duration = speech("sesler\\giris", "giris001.wav");
+            scene_->start_greeting(sim_->wall(), duration);
+            speechUntil_ = gameTime_ + duration;
+            resumeAfterSpeech_ = true;  // 0x52dfec pauses the actors and clock through the greeting
+        }
+    }
     if (!pendingFile_.empty() && gameTime_ >= pendingAt_) {
         speechUntil_ = gameTime_ + speech(pendingDir_, pendingFile_);
         pendingFile_.clear();
     }
     if (cutscene_ && gameTime_ >= speechUntil_) {
         if (!cutClips_.empty()) {
-            const auto [dir, file] = cutClips_.front();
-            cutClips_.erase(cutClips_.begin());
+            // TimerUyari 0x50a7e4: the Yaris reply starts at MCI frame 0x2ef.
+            if (const double fps = movie_.video.frame_rate(); movie_.active && fps > 0) {
+                movie_.t = 751.0 / fps;
+                movie_tick(0);
+            }
+            const auto& [dir, file] = cutClips_.front();
             speechUntil_ = gameTime_ + speech(dir, file);
+            cutClips_.clear();
         } else {
             cutscene_ = false;  // queue empty: stop the video and hide the panel
             stop_movie();
@@ -120,7 +190,12 @@ void App::game_update(double dt) {
     }
     const bool talking = gameTime_ < speechUntil_ || !pendingFile_.empty() || cutscene_;
     if (!talking && resumeAfterSpeech_) {
+        if (greeting_) {
+            greeting_ = showF2_ = false;
+            scene_->set_camera_mode(1); // ActorAnimEndFrameReached, 0x52f2b4
+        }
         resumeAfterSpeech_ = false;
+        panel_.open = false;
         arrowSign_.reset();
         sim_->set_paused(false);
     }
@@ -128,40 +203,30 @@ void App::game_update(double dt) {
         menuAfterSpeech_ = false;
         open_menu_question(false);
     }
-    if (!started_) {
-        // Startup delay 500 ms, then the greeting speech (0x52dfec).
-        startDelay_ += dt;
-        if (startDelay_ > 0.5) {
-            started_ = true;
-            speechUntil_ = gameTime_ + speech("sesler\\giris", "giris001.wav");
-        }
-    }
     if (gameTime_ < autodriveUntil_) autodrive_step();
     else if (autodriveUntil_ > 0) {
         autodriveUntil_ = 0;
         keys_[0] = keys_[1] = keys_[2] = keys_[3] = false;
     }
-    const int crash0 = sim_->crashSounds, horn0 = sim_->hornSounds;
-    sim_->update(dt, drive_input());
-    if (sim_->crashSounds != crash0)
-        if (auto p = fs_->find(std::format("sesler\\crash{}.wav", std::uniform_int_distribution<int>(1, 12)(rng_)))) audio_.play(audio_.load(*p));
-    if (sim_->hornSounds != horn0)
-        if (auto p = fs_->find("Arabalar\\korna.wav")) audio_.play(audio_.load(*p));
+    const int crash0 = sim_->crashSounds;
+    sim_->set_camera_mode(scene_->camera_mode());
+    sim_->update(dt, replay_input(drive_input()));
+    if (sim_->crashSounds != crash0) {
+        if (joy_ && opt_.rumble) SDL_RumbleJoystick(joy_, 30000, 16000, 150);
+        if (!crash_ || !crash_->playing()) {
+            if (auto p = fs_->find(std::format("sesler\\crash{}.wav", std::uniform_int_distribution<int>(1, 12)(rng_))))
+                crash_ = audio_.start(audio_.load(*p));
+        }
+    }
     scene_->update_camera(*sim_, dt);
     if (!sim_->paused()) scene_->update(dt);
-    world_sounds();
-    if (engine_) {
-        // Engine pitch bands (DRIVING.md §8): base 0/20/40 km/h, 300 Hz per km/h over 11500 Hz.
-        const float kmh = sim_->player().body->kmh();
-        const float base = kmh < 20 ? 0.0f : kmh < 40 ? 20.0f : 40.0f;
-        engine_->set_pitch(((kmh - base) * 300 + 11500) / 11025.0f);
-        engine_->set_gain(sim_->paused() ? 0.0f : 0.35f);
-    }
+    if (audio_.enabled()) world_sounds();
     if (!sim_->paused() && !menuMode_ && !talking && !reportVisible_ && sim_->time() >= timeLimit_) map_end();
 }
 
 void App::game_key(SDL_Keycode k, bool down) {
-    const int idx = k == SDLK_UP ? 0 : k == SDLK_DOWN ? 1 : k == SDLK_LEFT ? 2 : k == SDLK_RIGHT ? 3 : k == SDLK_F ? 4 : -1;
+    const int idx = k == SDLK_UP ? 0 : k == SDLK_DOWN ? 1 : k == SDLK_LEFT ? 2 : k == SDLK_RIGHT ? 3 :
+                    k == SDLK_F ? 4 : k == opt_.handbrakeKey ? 5 : -1;
     if (idx >= 0) keys_[idx] = down;
     if (!down || screen_ != Screen::Game) return;
     if (reportVisible_) {
@@ -169,7 +234,20 @@ void App::game_key(SDL_Keycode k, bool down) {
         if (k == SDLK_RETURN || k == SDLK_KP_ENTER) close_report();
         return;
     }
-    if (gameTime_ < speechUntil_ || panel_.open || cutscene_) return;  // ignored while talking, a question or a video panel
+    if (!started_ || gameTime_ < speechUntil_ || panel_.open || cutscene_) return;
+    if (demo_ && k >= SDLK_1 && k <= SDLK_5) {
+        sim_->set_paused(true);
+        reportTarget_ = static_cast<int>(k - SDLK_1) + 1;
+        reportText_ = sim_->rules().report(session_total());
+        reportVisible_ = true;
+        return;
+    }
+    if (demo_ && k >= SDLK_7 && k <= SDLK_9) {
+        sim_->set_paused(true);
+        start_cutscene(1 + 3 * static_cast<int>(k - SDLK_7));
+        resumeAfterSpeech_ = true;
+        return;
+    }
     switch (k) {
         case SDLK_SPACE:
             if (!menuMode_) {
@@ -199,6 +277,7 @@ void App::game_key(SDL_Keycode k, bool down) {
         case SDLK_L: if (!sim_->paused()) scene_->cycle_camera(false); break;
         case SDLK_O: scene_->set_camera_mode(1); break;
         case SDLK_M:
+            scene_->radio_gesture(sim_->wall());
             if (radio_) {
                 radio_.reset();
             } else if (!playlist_.empty()) {
@@ -230,7 +309,7 @@ std::vector<glm::vec4> App::panel_line_rects() const {
 }
 
 void App::game_click(glm::vec2 hud, glm::vec2) {
-    if (screen_ != Screen::Game || reportVisible_ || gameTime_ < speechUntil_) return;
+    if (screen_ != Screen::Game || !started_ || reportVisible_ || cutscene_ || gameTime_ < speechUntil_) return;
     if (panel_.open) {
         const auto rects = panel_line_rects();
         for (std::size_t i = 0; i < rects.size(); ++i) {
@@ -269,7 +348,6 @@ void App::open_sign_question(int sign) {
         panel_.lines = {"", exe_->ansi_or(0x53419c, "Bu soru daha önce soruldu."), ""};
         panel_.tags = {0, 99, 0};
         speechUntil_ = gameTime_ + speech_random("bilmistin", 'b', 5);
-        panel_.open = false;
         resumeAfterSpeech_ = true;
         log_info("sign L{} already answered", s.number);
         return;
@@ -345,19 +423,26 @@ void App::world_sounds() {
         if (v) v->set_gain(sim_->paused() ? 0.0f : g);
     };
     const glm::vec3 cam = scene_->camera_pos();
-    // Sirens (Arabalar\ambulans.wav / polis.wav): nearest siren car within 45 m (0x5429a4 tail).
-    int best = -1;
-    float bestD = 45;
-    for (std::size_t i = 0; i < sim_->cars().size(); ++i) {
-        const Car& c = sim_->cars()[i];
-        if (!c.active || !c.siren) continue;
-        const float d = glm::length(c.body->position() - cam);
-        if (d < bestD) bestD = d, best = static_cast<int>(i);
+    // TMotorlu.Progress 0x5438b6: separate engine voices with a 45 m cutoff.
+    for (const auto& c : sim_->cars()) {
+        auto& voice = engines_[static_cast<std::size_t>(c.type - 1)];
+        const bool emergency = c.type == 12 || c.type == 13;
+        if (!c.active || (emergency && !c.siren)) {
+            voice.reset();
+            continue;
+        }
+        const auto& car = *c.body;
+        const float d = glm::length(car.position() - cam);
+        const char* file = c.type == 12 ? "Arabalar\\ambulans.wav" : c.type == 13 ? "Arabalar\\polis.wav" : "Arabalar\\motor.wav";
+        loop(voice, file, d <= 45, c.player ? gain(200, std::round(std::max(d, 6.f))) : gain(100, std::round(d)));
+        if (!voice || emergency || sim_->paused()) continue;
+        // Use actual shaft RPM for Jolt; oxGLODE uses road speed.
+        const float kmh = opt_.backend == Backend::Jolt
+                            ? std::abs(car.drivetrain().rpm) * (std::numbers::pi_v<float> / 30) * car.params().radius * 10.8f
+                            : car.kmh();
+        const float base = kmh < 20 ? 0.0f : kmh < 40 ? 20.0f : 40.0f;
+        voice->set_pitch(std::round((kmh - base) * 300 + 11500) / 11025.0f);
     }
-    if (best != sirenCar_) siren_.reset();
-    sirenCar_ = best;
-    loop(siren_, best >= 0 && sim_->cars()[static_cast<std::size_t>(best)].type == 12 ? "Arabalar\\ambulans.wav" : "Arabalar\\polis.wav", best >= 0,
-         gain(100, std::max(bestD, 1.0f)) * 2.0f);
     // Train (sesler\Tren.wav): XZ distance to the train segment, silent beyond 90 m, -60 dB/100 per m.
     float td = 1e9f;
     if (sim_->has_train() && sim_->train().running) {
@@ -394,10 +479,11 @@ void App::open_menu_question(bool esc) {
         panel_.tags = {0, 2, 3};
     } else {
         panel_.question = exe_->short_or(0x5331f4, "Tebrikler ! Devam etmek için seçiniz...");
-        const std::string t1 = mapIndex_ < 4 ? exe_->short_or(0x533264, " > Bir sonraki haritaya geç.")
-                                             : exe_->short_or(0x53321c, ">> Sonucu TOYOTASA'ya yolla...");
+        std::string t1;
+        if (mapIndex_ < 4) t1 = exe_->short_or(0x533264, " > Bir sonraki haritaya geç.");
+        else if (keyPanel_) t1 = exe_->short_or(0x53321c, ">> Sonucu TOYOTASA'ya yolla...");
         panel_.lines = {t1, exe_->short_or(0x53323c, " > Bu haritaya devam et."), exe_->short_or(0x533258, " > Çıkış.")};
-        panel_.tags = {1, 2, 3};
+        panel_.tags = {t1.empty() ? 0 : 1, 2, 3};
     }
 }
 
@@ -461,46 +547,41 @@ void App::map_end() {
         r.set_score(0);
         answeredSigns_.clear();
         sim_->reset_clock();
-        start_cutscene(1, "puan_toplayamama", 't');
+        start_cutscene(1);
         reportTarget_ = mapIndex_;
         reportText_ = r.report(session_total());
         reportVisible_ = true;
         sim_->set_paused(true);
         return;
     }
-    perMap_[mapIndex_] = r.score();  // overwrite, not max
+    // The original has four campaign slots, not one slot per playable map.
+    if (mapIndex_ <= 4) perMap_[mapIndex_] = r.score();
     log_info("map {} passed with {} points", mapIndex_, r.score());
-    static const char* dirs[5] = {"", "ilk_etabi_gecme", "ikinci_etabi_gecme", "", "oyun_bitirme"};
-    static const char pre[5] = {0, 'i', 'h', 0, 'f'};
-    if (mapIndex_ == 2 || mapIndex_ == 4) start_cutscene(mapIndex_ == 2 ? 4 : 7, dirs[mapIndex_], pre[mapIndex_]);
-    else if (pre[mapIndex_]) speechUntil_ = gameTime_ + speech_random(dirs[mapIndex_], pre[mapIndex_], 5);
-    if (mapIndex_ == 4 && to_lower_ascii(cfg_.text("Logo", "True")) != "false") keyPanel_ = true;
+    if (mapIndex_ == 1) speechUntil_ = gameTime_ + speech_random("ilk_etabi_gecme", 'i', 5);
+    if (mapIndex_ == 2 || mapIndex_ == 4) start_cutscene(mapIndex_ == 2 ? 4 : 7);
+    keyPanel_ = mapIndex_ == 4 && logo_enabled(cfg_);
     if (profile_ && mapIndex_ < 4 && profile_->unlocked() < mapIndex_ + 1) {
         profile_->set_unlocked(mapIndex_ + 1);
         save_profile();
     }
     menuMode_ = true;
     sim_->set_paused(true);
-    if (mapIndex_ == 3) open_menu_question(false);
-    else menuAfterSpeech_ = true;
+    if (cutscene_ || gameTime_ < speechUntil_) menuAfterSpeech_ = true;
+    else open_menu_question(false);
 }
 
-void App::start_cutscene(int firstK, const std::string& speechDir, char speechPrefix) {
-    // MapEnd 0x530770: speech clip, then a random car's dialogue clip and the Yaris reply, while
-    // Video\<car>_yaris[_L].mpg plays in the cutscene panel; non-Logo builds use "<car>4ls"/"7ls".
+void App::start_cutscene(int firstK) {
+    // With +0x214 set, 0x534ec8/0x535029/0x535221 queue the car and Yaris, not standalone narration.
     static const char* carNames[3] = {"camry", "rav4", "sedan"};
     const std::string car = carNames[std::uniform_int_distribution<int>(0, 2)(rng_)];
-    const bool logo = to_lower_ascii(cfg_.text("Logo", "True")) != "false";
+    const bool logo = logo_enabled(cfg_);
     const int k = firstK + std::uniform_int_distribution<int>(0, 2)(rng_);
     const int ky = firstK + std::uniform_int_distribution<int>(0, 2)(rng_);
-    cutClips_.clear();
-    cutClips_.push_back({"sesler\\" + speechDir, std::format("{}{:03}.wav", speechPrefix, std::uniform_int_distribution<int>(1, 5)(rng_))});
-    const bool ls = !logo && (firstK == 4 || firstK == 7);
-    cutClips_.push_back({"Video\\" + car, car + (ls ? std::to_string(firstK) + "ls" : std::to_string(k)) + ".wav"});
-    cutClips_.push_back({"Video\\yaris", "yaris" + (ls && firstK == 7 ? std::string("7ls") : std::to_string(ky)) + ".wav"});
-    start_movie("Video\\" + car + (logo ? "_yaris_L.mpg" : "_yaris.mpg"), false);  // speech still plays without video
+    const bool ls = !logo && firstK != 1;
+    cutClips_ = {{"Video\\yaris", "yaris" + (ls && firstK == 7 ? std::string("7ls") : std::to_string(ky)) + ".wav"}};
+    start_movie("Video\\" + car + (logo ? "_yaris_L.mpg" : "_yaris.mpg"), false);
     cutscene_ = true;
-    speechUntil_ = gameTime_;  // the queue starts on the next update
+    speechUntil_ = gameTime_ + speech("Video\\" + car, car + (ls ? std::to_string(firstK) + "ls" : std::to_string(k)) + ".wav");
 }
 
 void App::close_report() {
@@ -509,19 +590,21 @@ void App::close_report() {
         start_map(reportTarget_);
         return;
     }
+    const int score = sim_->rules().score();  // same-map Demo report resets counters only
     sim_->rules().reset_attempt();
-    sim_->reset_clock();
+    sim_->rules().set_score(score);
     menuMode_ = false;
     sim_->set_paused(false);
 }
 
 void App::exit_to_menu() {
     save_profile();
+    schoolBus_ = sim_->rules().schoolBus;
+    crash_.reset();
     scene_.reset();
     sim_.reset();
-    engine_.reset();
+    engines_ = {};
     radio_.reset();
-    siren_.reset();
     trainSnd_.reset();
     bell_.reset();
     water_.reset();
@@ -529,6 +612,7 @@ void App::exit_to_menu() {
     menuMode_ = false;
     keyPanel_ = false;
     goto_screen(Screen::Main);
+    introTime_ = clock_ - introTick_ * 0.015;
     play_music("sesler\\trafik_ses2.mp3");
 }
 
@@ -610,6 +694,8 @@ void App::game_draw() {
                 load_map(loadingMap_);
             } catch (const std::exception& e) {
                 log_error("map load: {}", e.what());
+                sim_.reset();
+                scene_.reset();
                 message_box(e.what(), "Hata");
                 goto_screen(Screen::Main);
                 return;
@@ -618,7 +704,11 @@ void App::game_draw() {
         if (scene_ && screenTime_ >= loadingUntil_) goto_screen(Screen::Game);
         return;
     }
-    scene_->draw(*sim_, vw_, vh_, arrowSign_, gameTime_ < speechUntil_);
+    // Extend horizontal FOV, keeping the HUD and its picking coordinates at the original vertical scale.
+    const int sceneWidth = std::max(vw_, w_);
+    r_->set_viewport(0, vy_, sceneWidth, vh_);
+    scene_->draw(*sim_, sceneWidth, vh_, arrowSign_, gameTime_ < speechUntil_);
+    r_->set_viewport(vx_, vy_, vw_, vh_);
     r_->begin_2d(800, 600);
     const Rules& r = sim_->rules();
     if (reportVisible_) {
@@ -628,7 +718,7 @@ void App::game_draw() {
     const int el = static_cast<int>(sim_->time());
     text_.draw_shadowed(std::format("Süre : {:02}:{:02}:{:02}", el / 3600, el / 60 % 60, el % 60), 780, 510, F::Hud, kHud, 1);
     text_.draw_shadowed("Puan : " + std::to_string(r.score()), 780, 535, F::Hud, kHud, 1);
-    text_.draw_shadowed(std::to_string(static_cast<int>(sim_->player().body->kmh())) + " km/h", 780, 560, F::Hud, kHud, 1);
+    text_.draw_shadowed(std::to_string(std::lround(sim_->player().body->kmh())) + " km/h", 780, 560, F::Hud, kHud, 1);
     text_.draw_shadowed(exe_->ansi_or(0x52dc20, "Soruları yanıtlamak için [BOŞLUK] tuşuna basın..."), 780, 10, F::Hud, kHud, 1);
     if (r.score() >= required_ && mapIndex_ != 4 && std::fmod(gameTime_, 1.2) < 0.7 && !menuMode_)
         text_.draw_shadowed(exe_->ansi_or(0x52dc5c, "Sonraki bölüme geçmek için [F4] tuşuna basın..."), 780, 30, F::Hud, kHud, 1);
@@ -665,7 +755,8 @@ void App::game_draw() {
             text_.draw_shadowed(panel_.lines[i], 30, rc.y, F::Hud, hover && panel_.tags[i] ? kYellow : kHud);
         }
     }
-    if (sim_->paused() && !panel_.open && !reportVisible_ && !menuMode_) text_.draw_shadowed("||", 400, 280, F::Huge, kHud, 2);
+    if (started_ && sim_->paused() && !resumeAfterSpeech_ && !panel_.open && !reportVisible_ && !menuMode_)
+        text_.draw_shadowed("||", 400, 280, F::Huge, kHud, 2);
     if (keyPanel_ && !reportVisible_) {
         const int T = session_total();
         const std::string t = "Anahtar = " + score_key(T) + "\nToplam Puanın = " + std::to_string(T) +

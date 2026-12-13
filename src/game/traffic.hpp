@@ -1,6 +1,6 @@
 #pragma once
+#include <functional>
 #include <memory>
-#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -19,9 +19,7 @@ struct VehicleType {
 extern const VehicleType kVehicleTypes[16];
 inline constexpr int kPlayerType = 3;  // YARIS "Afacan"
 
-// Traffic-light group state (TIsiklar 0x53d920). Phases advance on a clock that
-// does not run while the game is paused, and at most one phase per update,
-// which reproduces the original wall-clock behaviour after a pause.
+// TIsiklar 0x53d920: wall time runs during pause, but phases only advance on live ticks.
 struct LightState {
     bool red = false, yellow = false, green = false;
     double redOn = 0, yellowOn = 0, greenOn = 0;  // sim time the lamp switched on
@@ -29,7 +27,7 @@ struct LightState {
 
 struct Car {
     int type = 0;  // 1..16
-    std::unique_ptr<OdeCar> body;
+    std::unique_ptr<Vehicle> body;
     bool active = false, player = false;
     glm::vec3 color{1, 0, 0};
     // Road-graph state (TCisim): current road, travel from -> to.
@@ -46,6 +44,7 @@ struct Car {
     // Violations the player can report (TAraba+0xb0: 1 red light, 2 litter, 3 parking).
     int violation = 0;
     bool runsRed = false;
+    bool waitingLight = false, yieldingToWalker = false;
     bool brakeLights = false, reverseLights = false;
     // Emergency vehicles (kinds 12/13): siren flag +0x11c and priority +0xe8 (101 ambulance, 100 police).
     bool siren = false;
@@ -57,9 +56,9 @@ struct Car {
     int busPenalised = -1;   // player: bus already penalised (+0x138)
     double lastBusWarn = -100;
     bool parked = false;     // wrong-parked (flag 0x10000)
-    bool playerBehind = false;  // school bus: the player was behind it within 25 m while unloading
-    int rowCode = 0;         // right-of-way direction code (+0xe4): 2 right, 3 ahead, 4 left
-    double lastRowPenalty = -100, waitingSince = -1;
+    int overtaking = -1;  // index of the car being passed (+0xfc)
+    double passedAt = -100;
+    double lastRowPenalty = -100;
     bool inHospitalZone = false;  // +0x148, set on a TLHastahane road
 };
 
@@ -68,9 +67,9 @@ struct Pedestrian {
     int model = 0;          // 0..14: a1..a5, k1..k5, ak1..ak5
     int walk = -1;          // index into MapData::walks
     int from = -1, to = -1;
-    float along = 0, speed = 0;
+    float along = 0, speed = 0, cruise = 4;
     bool active = false;
-    double lastHit = -100;
+    int waitingLight = -1;
     glm::vec3 pos{0}, dir{0, 0, 1};
     float animTime = 0;      // walk cycle position (s); frozen while standing
     int latchedLight = -1;   // +0x11c: light already reported for the code-5 question
@@ -84,7 +83,7 @@ struct LevelCrossing {
     bool closed = false;
     float boom = -70;      // degrees: 0 closed (horizontal), -70 open
     bool moving = false;   // bell rings while the boom moves
-    dGeomID block = nullptr;
+    StaticId block = 0;
 };
 
 struct Train {
@@ -103,12 +102,16 @@ public:
         int activeCarLimit = 11;
         unsigned seed = 1;
         std::vector<std::vector<glm::vec3>> pedColors;  // per type 1..3 (index 0..2)
+        Backend backend = defaultBackend;
+        int physicsHz = defaultPhysicsHz;
+        VehicleTuning tuning;
     };
     Sim(const MapData& map, const std::vector<CarParams>& carParams, const std::vector<glm::vec3>& carColors, Config cfg);
 
-    // One real frame. `input` drives the player. Returns nothing; read state.
+    // One logical tick, independent of presentation and physics substeps.
     void update(double dt, const DriveInput& input);
     void set_paused(bool p);
+    void set_camera_mode(int mode) { cameraMode_ = mode; }
     bool paused() const { return paused_; }
     void reset_clock() { time_ = 0; }
     double time() const { return time_; }  // map clock: HUD "Süre", stops while paused
@@ -141,16 +144,19 @@ public:
     // Events for audio.
     int crashSounds = 0;   // incremented on every dynamic contact >= 0.5 with the player
     int hornSounds = 0;
+    std::function<void(const Car&)> onHorn;
     int pedYieldSounds = 0;  // every 5th "Dikkat Yayaya Öncelik Tanı" plays sesler\\yaya.wav
 
 private:
     void place(Car& c, int a, int b, float dist, float cruise);
     void activate(Car& c);
     void deactivate(Car& c);
+    void sound_horn(const Car& c);
+    void update_view(float distance);
     void spawner();          // city maps (0x53c8c0) and Otoban (0x52a90c)
-    void school_bus(Car& c, double dt);
+    void school_bus(Car& c);
     void bus_rules(Car& p);
-    bool right_of_way(Car& c, int* code);  // 0x5390d0 (simplified right-hand rule)
+    void junction_rules(Car& c, float rem, float kmh);
     void update_train(double dt);
     void park(Car& c);
     void update_lights();
@@ -161,8 +167,11 @@ private:
     void player_rules(Car& c);
     void violation_generator();
     void update_pedestrians(double dt);
-    void place_pedestrian(Pedestrian& p);
-    double lastYield_ = -100;
+    void spawn_pedestrians(bool initial);
+    void position_pedestrian(Pedestrian& p);
+    void crossing_rules(Car& c, float rem, float speed);
+    float half_extent(const Car& c) const;  // half-length projected onto the road
+    bool in_probe(const Car& car, const Car& other, float speed) const;
     int car_ahead(const Car& c, float* gap) const;
     glm::vec3 node(int i) const { return {map_.nodes[static_cast<std::size_t>(i)].pos[0], map_.nodes[static_cast<std::size_t>(i)].pos[1], map_.nodes[static_cast<std::size_t>(i)].pos[2]}; }
     int slot_of(int nodeIdx, int neighbour) const;
@@ -179,11 +188,22 @@ private:
     std::vector<Pedestrian> peds_;
     Rules rules_;
     std::mt19937 rng_;
-    double time_ = 0, wall_ = 0, lastViolationRoll = -15;
+    double time_ = 0, wall_ = 0, lastViolationRoll = 0;
     bool paused_ = false;
     double lastCrashPenalty_ = -100;
     bool armParking_ = false;
-    double lastSpawn_ = -100;
+    double lastSpawn_ = 0, lastPedSpawn_ = 0;
+    int cameraMode_ = 1;
+    struct RoadView {
+        bool visible = false;
+        int toward = -1;  // side street: spawn toward this visible junction
+        bool spawnWalkers = false;
+    };
+    std::vector<RoadView> view_;
+    std::vector<int> visibleRoads_;
+    struct Zebra { int walk, toward; float dist; };
+    std::vector<std::vector<Zebra>> zebras_;
+    std::vector<int> crossedRoad_;  // reciprocal walk-side effects
     int yieldCount_ = 0;
     std::vector<LevelCrossing> crossings_;
     Train train_;

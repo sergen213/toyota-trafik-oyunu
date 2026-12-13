@@ -35,8 +35,7 @@ public:
     State state() const { return state_; }
     // Click on answer line 0..2. Returns the score delta (+10 / -10).
     int answer(int line);
-    // After a failure the original starts a new round on the next click
-    // while the old question stays visible (quirk kept).
+    // A failed attempt clears the counters but leaves the last question clickable.
     void restart_round();
     int correct() const { return correct_; }
     int asked() const { return asked_; }

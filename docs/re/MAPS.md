@@ -293,7 +293,7 @@ Signs (texture `Lnn` → `TIsaret\Levha<nn>.jpg`; pos = root, plate centre is +0
 | `signs[] {on, toward, dist, kind, tex, left_side, pos, facing}` | `on` = `N<i>`, or `C<id>` for connection-attached signs; `pos` = root, §4 |
 | `crossings[] {on_road, toward, dist, flag28, walk}` | TEtkiKesisme; `on_road` = connection id (road or walk) |
 | `meshes[] {file, cls, origin, x_axis, y_axis, z_axis}` | world = origin + x·x_axis + y·y_axis + z·z_axis for raw file vertex (x,y,z); `file` relative to the game dir; `relative_to` set when the parent is a native game object |
-| `static_boxes[] {center, size, facing}` | ODE static boxes: world centre, full size (w,h,d), facing = local +Z (45° for corner boxes) |
+| `static_boxes[] {center, size, facing}` | ODE static boxes: world centre, full size (w,h,d), facing = local +Z (45° for corner boxes); null size means an unregistered anchor |
 | `misc[]` | billboards (dummy pos, facing) and the two `TGLLightSource`s |
 | `car_placement[] {car, a, b, dist_from_a, p5, site}` | `PlaceCar` calls; `car2` = player; `p5` = speed arg (Random = 0 → 25 for AI) |
 | `random_call_sites` | addresses whose `Random()` result was forced to 0 (billboard texture, trees, AI speed) |

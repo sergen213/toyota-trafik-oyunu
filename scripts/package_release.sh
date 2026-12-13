@@ -7,22 +7,24 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
+linux_only=false
+if [[ ${1:-} == --linux-only ]]; then linux_only=true; shift; fi
 VER=${1:-$(sed -nE 's/^project\([a-z_]+ VERSION ([0-9.]+).*/\1/ip' CMakeLists.txt)}
 W64=${TTO_W64_ROOT:-$ROOT/work/w64u/ucrt64}
 DIST=$ROOT/dist
 LINUXDEPLOY=${LINUXDEPLOY:-linuxdeploy.appimage}  # the AppImage build bundles patchelf and the appimage plugin
 export NO_STRIP=1  # its bundled strip cannot read .relr.dyn of current Arch libraries
 mkdir -p "$DIST"
-LICENSES=(third_party/FidelityFX-SDK/LICENSE.txt third_party/ode-LICENSE-BSD.TXT)
+LICENSES=(third_party/FidelityFX-SDK/LICENSE.txt)
 
 # --- Linux AppImage ---
-cmake -S . -B build-appimage -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DTTO_BUILD_TESTS=OFF
-ninja -C build-appimage
-rm -rf build-appimage/AppDir
-DESTDIR=$ROOT/build-appimage/AppDir cmake --install build-appimage
-install -Dm644 README.md docs/LEGAL.md "${LICENSES[@]}" -t build-appimage/AppDir/usr/share/doc/toyota-trafik/
-rm -f "$DIST"/ToyotaTrafik-*-x86_64.AppImage
-cd build-appimage
+cmake -S . -B build-appimage-jolt -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+  -DTTO_BUILD_TESTS=OFF -DTTO_WITH_ODE=OFF
+cmake --build build-appimage-jolt --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
+rm -rf build-appimage-jolt/AppDir
+DESTDIR=$ROOT/build-appimage-jolt/AppDir cmake --install build-appimage-jolt
+install -Dm644 README.md docs/{LEGAL,TESTING,PARITY}.md "${LICENSES[@]}" -t build-appimage-jolt/AppDir/usr/share/doc/toyota-trafik/
+cd build-appimage-jolt
 # Qt platform/theme plugins for the launcher, in Arch's own layout (usr/lib/qt6/plugins) so linuxdeploy bundles their
 # dependencies; host GL/Wayland/X client libraries stay excluded like the game's.
 QTP=/usr/lib/qt6/plugins
@@ -37,17 +39,25 @@ done
 "$LINUXDEPLOY" --appdir AppDir --exclude-library "libvulkan.so*" -e AppDir/usr/bin/toyota-trafik -e AppDir/usr/bin/toyota-trafik-launcher \
   $(find AppDir/usr/lib/qt6/plugins -name '*.so' -printf '--library %p ') \
   -d "$ROOT/data/toyota-trafik.desktop" -i "$ROOT/data/toyota-trafik.svg"
+# The game can require a newer C++ ABI than an otherwise compatible desktop.
+install -m755 /usr/lib/{libstdc++.so.6,libgcc_s.so.1,libharfbuzz.so.0,libfribidi.so.0} AppDir/usr/lib/
 # Licence texts of every Arch package that contributed a bundled library.
-for so in AppDir/usr/lib/*.so*; do pacman -Qqo "/usr/lib/$(basename "$so")" 2>/dev/null || true; done | sort -u >AppDir/usr/share/doc/toyota-trafik/bundled-packages.txt
-while read -r p; do
+for so in AppDir/usr/lib/*.so* AppDir/usr/lib/qt6/plugins/*/*.so; do
+  if [[ -f ${so#AppDir} ]]; then pacman -Qo --quiet "${so#AppDir}"; fi
+done | sort -u | xargs -r pacman -Q >AppDir/usr/share/doc/toyota-trafik/bundled-packages.txt
+while read -r p version; do
   if [[ -d /usr/share/licenses/$p ]]; then cp -r "/usr/share/licenses/$p" AppDir/usr/share/doc/toyota-trafik/licenses-"$p"; fi
 done <AppDir/usr/share/doc/toyota-trafik/bundled-packages.txt
+install -Dm644 /usr/share/licenses/spdx/{GPL-2.0,GPL-3.0,LGPL-2.1,LGPL-3.0}-only.txt \
+  -t AppDir/usr/share/doc/toyota-trafik/licenses/
 # linuxdeploy's bundled patchelf corrupts current Arch libraries (crash in ld.so): restore the untouched copies and
 # resolve bundled libraries through LD_LIBRARY_PATH instead of rewritten RPATHs.
 # Plugin copies linuxdeploy also placed in usr/lib (no /usr/lib original) are dropped; they load from qt6/plugins.
 for so in AppDir/usr/lib/*.so*; do
   if [[ -f /usr/lib/$(basename "$so") ]]; then cp -f "/usr/lib/$(basename "$so")" "$so"; else rm -f "$so"; fi
 done
+# libproxy's private backend is not in the system library search directory.
+install -m755 /usr/lib/libproxy/libpxbackend-1.0.so AppDir/usr/lib/
 (cd AppDir/usr/lib/qt6/plugins && for f in */*.so; do cp -f "$QTP/$f" "$f"; done)
 rm -f AppDir/AppRun
 # No arguments: the launcher. Arguments (scripts, --game ...) or TTO_APPIMAGE_ENTRY=toyota-trafik: the game itself.
@@ -62,19 +72,29 @@ case $entry in toyota-trafik|toyota-trafik-launcher) ;; *) echo "AppRun: invalid
 exec "$HERE/usr/bin/$entry" "$@"
 EOF
 chmod +x AppDir/AppRun
-ARCH=x86_64 VERSION=$VER appimagetool -n AppDir "$DIST/ToyotaTrafik-$VER-x86_64.AppImage"
+if find AppDir -type f | grep -iE '\.(3ds|smd|vdd|avi|mp3|wav|bmp|jpg|tga)$|TrafikOyunu\.exe|SoruBank|UserData'; then
+  echo "proprietary file in AppDir" >&2; exit 1
+fi
+image="ToyotaTrafik-$VER-x86_64.AppImage"
+ARCH=x86_64 VERSION=$VER appimagetool -n AppDir "$DIST/$image"
+if $linux_only; then
+  cd "$DIST"
+  sha256sum "$image" > "$image.sha256"
+  exit 0
+fi
 cd "$ROOT"
 
 # --- Windows zip ---
 export TTO_W64_ROOT=$W64  # read by cmake/mingw-w64.cmake, also inside try_compile
 cmake -S . -B build-win -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake \
-  -DCMAKE_BUILD_TYPE=Release -DTTO_BUILD_TESTS=OFF -DSTB_INCLUDE_DIR=/usr/include/stb
+  -DCMAKE_BUILD_TYPE=Release -DTTO_BUILD_TESTS=OFF -DTTO_WITH_ODE=OFF -DSTB_INCLUDE_DIR=/usr/include/stb
 ninja -C build-win
 STAGE=build-win/ToyotaTrafik-$VER-windows-x64
 rm -rf "$STAGE" && mkdir -p "$STAGE/data"
 x86_64-w64-mingw32-strip -o "$STAGE/toyota-trafik.exe" build-win/toyota-trafik.exe
 cp data/maps.json "$STAGE/data/"
 cp README.md docs/LEGAL.md "${LICENSES[@]}" data/toyota-trafik.ico "$STAGE/"
+cp build-appimage-jolt/AppDir/usr/share/doc/toyota-trafik/third_party/Jolt-LICENSE.txt "$STAGE/"
 # Fontconfig needs its config next to the DLLs (fonts come from %WINDIR%\Fonts).
 mkdir -p "$STAGE/etc" && cp -r "$W64/etc/fonts" "$STAGE/etc/"
 # DLL closure: every import found in the MSYS2 prefix is bundled; anything else must be a Windows/driver DLL.

@@ -6,6 +6,34 @@ cd build && ctest --output-on-failure                     # unit tests; data and
 TTO_GAME_DIR="/path/to/Toyota Trafik Oyunu v2" xvfb-run -a -s "-screen 0 1280x1024x24" ctest --output-on-failure
 ```
 
+## Solver comparison and in-game diagnostics
+
+Set `TTO_GAME_DIR` to an installed game. Run from the project root with a display and a fresh result path:
+
+```sh
+build/toyota-trafik --physics=jolt --renderer vulkan --self-test jolt.json
+build/toyota-trafik --physics=ode --renderer gl --self-test ode.json
+build/tto_drive_bench --scenario straight --fps all --csv straight.csv
+build/tto_drive_bench --scenario city --city-seconds 600 --csv traffic.csv
+```
+
+Self-test creates a temporary profile. It uses real quiz answers and sign picking with a test camera, places a traffic
+vehicle for the crash check, and submits frames at checkpoints. A pass is not proof that a player can drive every
+route. With SDL's dummy audio device the queue test verifies sample consumption, not audible output. The Vulkan
+tests require a presentable Vulkan device. Xvfb alone may only support OpenGL; use a hardware-backed compositor
+for Vulkan. For private Wayland runs set `SDL_VIDEO_DRIVER=wayland` and unset `DISPLAY`.
+
+`--record inputs.txt` and `--replay inputs.txt` operate on driving controls at 60 Hz, not menu choices.
+Use the same `--seed`, `--fixed-step` and `--script` for matching map loads and questions. Keep separate
+`--save` directories. `--telemetry run.jsonl` records the player, wheels, traffic commands, routes, mission state,
+light bits (red=1, yellow=2, green=4), body counts and previous render counters. Compute native and generated
+presentation rates independently from counter differences over `realNs`. `gameTickMs` includes gameplay and audio;
+it is not pure solver time. Diagnostics add CPU and I/O overhead.
+
+`--save-tuning stock.json` writes unit multipliers. Edit torque, spring, damping, grip or steering (0.25–4)
+and run `--physics=jolt --tuning stock.json`. These adjust the derived controller, never original files.
+Recordings, tuning exports, telemetry and self-test results require new output paths.
+
 ## Unit tests (`tto_tests`, GoogleTest)
 
 | Suite | Covers |
@@ -46,9 +74,8 @@ the arrow keys and drives through the normal physics and rules.
 ## Comparison with the original
 
 The original was run under Wine with the same path (`work/runs/recover_verified/`, private). Its report text, HUD
-layout and menu layout served as references. The fonts differ (Noto instead of MS Sans Serif), so pixel-exact
-comparison is not done. Physics constants are copied from the disassembly; handling was not measured
-frame by frame against the original, so feel can differ (open item in ROADMAP).
+layout and menu layout served as references. The fonts differ (Noto instead of MS Sans Serif).
+See [parity evidence](PARITY.md) for measured driving targets and remaining comparison gaps.
 
 ## Legal check before publishing
 

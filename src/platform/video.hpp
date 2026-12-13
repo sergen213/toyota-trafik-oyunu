@@ -23,6 +23,7 @@ public:
     int width() const;
     int height() const;
     double duration() const;
+    double frame_rate() const;
     // Decode up to time t (seconds from the start of the stream); returns true when `out`
     // received a new frame. Seeking backwards restarts the stream.
     bool frame_at(double t, Image& out);

@@ -1,5 +1,8 @@
 // toyota-trafik: native Linux reimplementation of "Cancan ile Toyota Trafik Oyunu".
 // Requires the user's own installed game folder (see docs/BUILDING.md).
+#include <charconv>
+#include <cmath>
+#include <nlohmann/json.hpp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +29,18 @@ void usage() {
         "  --size WxH       window size (default 1024x768)\n"
         "  --mute           no audio\n"
         "  --renderer <r>   auto (default: Vulkan, falls back to OpenGL), vulkan or gl\n"
+        "  --physics=jolt|ode  select solver (ODE only in comparison builds)\n"
+        "  --physics-hz N   Jolt tick rate: 60, 120 or 240 (default 60)\n"
+        "  --fps N          real-time frame cap; 0 uncapped, omitted uses vsync\n"
+        "  --graphics NAME  classic, enhanced, rt or ultra\n"
+        "  --self-test FILE run isolated gameplay checks and write JSON\n"
+        "  --telemetry FILE write per-tick diagnostic JSON lines to a new file\n"
+        "  --record FILE    record driving inputs; --replay FILE plays them back\n"
+        "  --tuning FILE    load Jolt JSON settings; --save-tuning FILE exports them\n"
+        "  --bind KEY=KEY   map a physical key to a gameplay key, e.g. W=Up\n"
+        "  --dead-zone N    joystick dead zone (0..0.95); --sensitivity N (0.1..3)\n"
+        "  --steering-axis N --throttle-axis N --brake-axis N (separate pedals)\n"
+        "  --rumble         request controller vibration on impact\n"
         "  --no-rt          disable Vulkan ray-traced shadows\n"
         "  --fsr <q>        AMD FSR 3.1.4 upscaling (Vulkan): off, native, quality, balanced, performance, ultra\n"
         "  --framegen       FSR 3.1.4 frame generation (implies --fsr quality when FSR is off)\n"
@@ -136,9 +151,13 @@ std::filesystem::path find_game_dir() {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     tto::Options o;
-    bool check = false;
+    bool check = false, joltOptions = false;
+    std::filesystem::path saveTuning;
+    auto& t = o.tuning;
+    const std::map<std::string, float*> scales{{"torque", &t.torqueScale}, {"spring", &t.springScale},
+        {"damping", &t.dampingScale}, {"grip", &t.gripScale}, {"steering", &t.steeringScale}};
     if (const char* g = std::getenv("TTO_GAME_DIR")) o.gameDir = g;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -149,7 +168,64 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--game") o.gameDir = next();
+        auto number = [&]<typename T>(T lo, T hi) {
+            const auto text = next();
+            T value{};
+            const auto end = text.data() + text.size();
+            const auto [ptr, ec] = std::from_chars(text.data(), end, value);
+            if (ec != std::errc{} || ptr != end || !std::isfinite(value) || value < lo || value > hi)
+                throw std::invalid_argument("invalid value for " + a);
+            return value;
+        };
+        if (a == "--physics" || a.starts_with("--physics=")) {
+            const auto backend = a == "--physics" ? next() : a.substr(10);
+            if (backend == "jolt") o.backend = tto::Backend::Jolt;
+#ifdef TTO_WITH_ODE
+            else if (backend == "ode") o.backend = tto::Backend::Ode;
+#endif
+            else throw std::invalid_argument("unknown or unavailable physics backend: " + backend);
+        } else if (a == "--physics-hz") {
+            o.physicsHz = number(60, 240);
+            if (o.physicsHz != 60 && o.physicsHz != 120 && o.physicsHz != 240)
+                throw std::invalid_argument("physics rate must be 60, 120 or 240");
+            joltOptions = true;
+        } else if (a == "--graphics") {
+            const auto preset = next();
+            if (preset != "classic" && preset != "enhanced" && preset != "rt" && preset != "ultra")
+                throw std::invalid_argument("unknown graphics preset: " + preset);
+            o.enhanced = preset != "classic";
+            o.ultra = preset == "ultra";
+            o.rayTracing = o.ultra || preset == "rt";
+        } else if (a == "--fps") o.fps = number(0, 1000);
+        else if (a == "--self-test") o.selfTest = next();
+        else if (a == "--telemetry") o.telemetry = next();
+        else if (a == "--record") o.record = next();
+        else if (a == "--replay") o.replay = next();
+        else if (a == "--tuning") {
+            const auto profile = nlohmann::json::parse(std::ifstream(next()));
+            if (!profile.is_object()) throw std::invalid_argument("expected tuning object");
+            for (const auto& [name, value] : profile.items()) {
+                if (!scales.contains(name) || !value.is_number() || value < 0.25 || value > 4)
+                    throw std::invalid_argument("unknown tuning scale or outside 0.25..4: " + name);
+                *scales.at(name) = value.get<float>();
+            }
+            joltOptions = true;
+        } else if (a == "--save-tuning") saveTuning = next();
+        else if (a == "--dead-zone") o.deadZone = number(0.f, 0.95f);
+        else if (a == "--sensitivity") o.sensitivity = number(0.1f, 3.f);
+        else if (a == "--steering-axis") o.steeringAxis = number(0, 255);
+        else if (a == "--throttle-axis") o.throttleAxis = number(0, 255);
+        else if (a == "--brake-axis") o.brakeAxis = number(0, 255);
+        else if (a == "--rumble") o.rumble = true;
+        else if (a == "--bind") {
+            const auto binding = next();
+            const auto pos = binding.find('=');
+            if (pos == std::string::npos) throw std::invalid_argument("expected KEY=KEY");
+            auto from = SDL_GetKeyFromName(binding.substr(0, pos).c_str());
+            auto to = SDL_GetKeyFromName(binding.substr(pos + 1).c_str());
+            if (!from || !to) throw std::invalid_argument("unknown key: " + binding);
+            o.bindings[from] = to;
+        } else if (a == "--game") o.gameDir = next();
         else if (a == "--import") {
             o.gameDir = import_into_pref(next(), false);
             if (o.gameDir.empty()) return 2;
@@ -157,7 +233,7 @@ int main(int argc, char** argv) {
         else if (a == "--save") o.saveDir = next();
         else if (a == "--script") o.script = next();
         else if (a == "--shots") o.shotDir = next();
-        else if (a == "--seed") o.seed = static_cast<unsigned>(std::stoul(next()));
+        else if (a == "--seed") o.seed = number(0u, std::numeric_limits<unsigned>::max());
         else if (a == "--size") {
             const std::string s = next();
             if (std::sscanf(s.c_str(), "%dx%d", &o.width, &o.height) != 2) { usage(); return 2; }
@@ -179,6 +255,29 @@ int main(int argc, char** argv) {
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
     }
+    if (joltOptions && o.backend != tto::Backend::Jolt)
+        throw std::invalid_argument("physics rate and tuning require --physics=jolt");
+    if (!saveTuning.empty()) {
+        nlohmann::json profile;
+        for (const auto& [name, value] : scales) profile[name] = *value;
+        std::ofstream file(saveTuning, std::ios::noreplace);
+        file << profile.dump(2) << '\n';
+        file.close();
+        if (!file) throw std::runtime_error("cannot create new tuning profile");
+        return 0;
+    }
+    if (!o.record.empty() && !o.replay.empty()) throw std::invalid_argument("choose record or replay");
+    if (!o.selfTest.empty()) {
+        if (check || !o.script.empty() || !o.record.empty() || !o.replay.empty() || !o.telemetry.empty())
+            throw std::invalid_argument("self-test runs its own input and reporting");
+        o.fixedStep = true;
+        if (!o.seed) o.seed = 3;
+        std::ofstream result(o.selfTest, std::ios::noreplace);
+        result << R"({"passed":false,"stage":"startup"})" << '\n';
+        result.close();
+        if (!result) throw std::runtime_error("cannot write self-test result");
+        if (o.gameDir.empty()) throw std::invalid_argument("self-test needs --game or TTO_GAME_DIR");
+    }
     if (o.gameDir.empty()) o.gameDir = find_game_dir();
     if (o.gameDir.empty()) {
         usage();
@@ -189,12 +288,26 @@ int main(int argc, char** argv) {
     if (check || !rep.ok()) {
         std::fputs(rep.text().c_str(), rep.ok() ? stdout : stderr);
         if (!rep.ok()) {
-            if (!check) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Toyota Trafik Oyunu", rep.text().c_str(), nullptr);
+            if (!check && o.selfTest.empty()) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Toyota Trafik Oyunu", rep.text().c_str(), nullptr);
             return 2;
         }
         return 0;
     }
-    remember_game_dir(o.gameDir);
+    struct Scratch {
+        std::filesystem::path path;
+        ~Scratch() {
+            std::error_code ec;
+            if (!path.empty()) std::filesystem::remove_all(path, ec);
+        }
+    } scratch;
+    if (!o.selfTest.empty()) {
+        o.saveDir = std::filesystem::temp_directory_path() / ("tto-selftest-" + std::to_string(std::random_device{}()));
+        if (!std::filesystem::create_directory(o.saveDir)) throw std::runtime_error("cannot create private self-test folder");
+        scratch.path = o.saveDir;
+    } else if (o.script.empty()) remember_game_dir(o.gameDir);
     tto::App app(std::move(o));
     return app.run();
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "toyota-trafik: %s\n", e.what());
+    return 2;
 }
