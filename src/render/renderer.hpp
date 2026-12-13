@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/fs.hpp"
 #include "formats/mesh.hpp"
 #include "render/image.hpp"
 
@@ -91,6 +92,8 @@ public:
     virtual void shutdown() = 0;
 
     // ---- resources
+    void set_art_dir(const std::filesystem::path& dir) { art_.emplace(dir); }
+    const Texture* art_texture(const std::string& name, int w, int h);
     const Texture* texture(const std::filesystem::path& p);  // cached by path
     const Texture* texture_image(const std::string& key, const Image& img);
     Texture create_texture(const Image& img, bool mipRepeat = true) { return backend_texture(img, mipRepeat); }
@@ -180,6 +183,7 @@ protected:
     Fog fog_;
     float time_ = 0.0f;
     bool enhanced_ = true, ultra_ = false, cameraDirty_ = true;
+    std::optional<GameFs> art_;
     std::unordered_map<std::string, Texture> cache_;
 };
 

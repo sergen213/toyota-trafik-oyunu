@@ -704,10 +704,9 @@ void App::game_draw() {
         if (scene_ && screenTime_ >= loadingUntil_) goto_screen(Screen::Game);
         return;
     }
-    // Extend horizontal FOV, keeping the HUD and its picking coordinates at the original vertical scale.
-    const int sceneWidth = std::max(vw_, w_);
-    r_->set_viewport(0, vy_, sceneWidth, vh_);
-    scene_->draw(*sim_, sceneWidth, vh_, arrowSign_, gameTime_ < speechUntil_);
+    // Expand the scene around the 4:3 HUD so picking stays in logical coordinates.
+    r_->set_viewport(0, 0, w_, h_);
+    scene_->draw(*sim_, w_, h_, arrowSign_, gameTime_ < speechUntil_);
     r_->set_viewport(vx_, vy_, vw_, vh_);
     r_->begin_2d(800, 600);
     const Rules& r = sim_->rules();

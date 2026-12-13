@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ToyotaTrafikOyunuNative VERSION 0.3.0 LANGUAGES C CXX)
+project(ToyotaTrafikOyunuNative VERSION 0.3.1 LANGUAGES C CXX)
 
 if("cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
   set(CMAKE_CXX_STANDARD 26)

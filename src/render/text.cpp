@@ -29,7 +29,7 @@ std::string match_font(const char* pattern) {
 
 }  // namespace
 
-bool TextRenderer::init(Renderer& r) {
+bool TextRenderer::init(Renderer& r, bool highResolution) {
     r_ = &r;
     if (!TTF_Init()) {
         log_error("TTF_Init: {}", SDL_GetError());
@@ -40,7 +40,8 @@ bool TextRenderer::init(Renderer& r) {
     struct { const std::string* file; float size; } spec[6] = {{&bold, 15}, {&sans, 13}, {&bold, 12}, {&bold, 17}, {&bold, 28}, {&bold, 14}};
     for (int i = 0; i < 6; ++i) {
         fonts_[i] = TTF_OpenFont(spec[i].file->c_str(), spec[i].size);
-        if (!fonts_[i]) {
+        if (highResolution) highRes_[i] = TTF_OpenFont(spec[i].file->c_str(), spec[i].size * 4);
+        if (!fonts_[i] || (highResolution && !highRes_[i])) {
             log_error("TTF_OpenFont {}: {}", *spec[i].file, SDL_GetError());
             return false;
         }
@@ -52,6 +53,10 @@ bool TextRenderer::init(Renderer& r) {
 void TextRenderer::shutdown() {
     flush_cache();
     for (auto*& f : fonts_) {
+        if (f) TTF_CloseFont(f);
+        f = nullptr;
+    }
+    for (auto*& f : highRes_) {
         if (f) TTF_CloseFont(f);
         f = nullptr;
     }
@@ -79,7 +84,8 @@ const Texture* TextRenderer::get(const std::string& s, Font f) {
         r_->destroy_texture(oldest->second.tex);
         cache_.erase(oldest);
     }
-    SDL_Surface* surf = TTF_RenderText_Blended(font(f), s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
+    TTF_Font* hd = highRes_[static_cast<int>(f)];
+    SDL_Surface* surf = TTF_RenderText_Blended(hd ? hd : font(f), s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
     if (!surf) return nullptr;
     SDL_Surface* rgba = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_ABGR8888);
     SDL_DestroySurface(surf);
@@ -94,8 +100,8 @@ const Texture* TextRenderer::get(const std::string& s, Font f) {
                     static_cast<std::size_t>(img.w) * 4);
     SDL_DestroySurface(rgba);
     Texture t = r_->create_texture(img, false);
-    t.w = img.w;
-    t.h = img.h;
+    // Keep the original font metrics for wrapping, alignment and clickable answers.
+    if (hd) TTF_GetStringSize(font(f), s.c_str(), s.size(), &t.w, &t.h);
     t.hasAlpha = true;
     return &cache_.emplace(std::move(key), Entry{t, ++use_}).first->second.tex;
 }

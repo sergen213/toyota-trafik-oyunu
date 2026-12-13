@@ -15,11 +15,38 @@ std::vector<std::uint8_t> flip_rows(const Image& img) {
     return out;
 }
 
+const Texture* Renderer::art_texture(const std::string& name, int w, int h) {
+    if (!art_ || name.contains("..") || name.contains(':')) return nullptr;
+    const std::string key = "art:" + name;
+    if (auto it = cache_.find(key); it != cache_.end()) return &it->second;
+    const auto path = art_->find(name + ".png");
+    if (!path) return nullptr;
+    Image img;
+    try {
+        img = load_image(*path);
+    } catch (const std::exception& e) {
+        log_warn("{}", e.what());
+        return nullptr;
+    }
+    if (img.w != 4 * w || img.h != 4 * h) {
+        log_warn("ignoring {}: expected {}x{}", name, 4 * w, 4 * h);
+        return nullptr;
+    }
+    Texture t = backend_texture(img, true);
+    // Menu placement uses the original pixel dimensions, not the GPU storage size.
+    t.w = w;
+    t.h = h;
+    return &(cache_[key] = t);
+}
+
 const Texture* Renderer::texture(const std::filesystem::path& p) {
     const std::string key = p.string();
     if (auto it = cache_.find(key); it != cache_.end()) return &it->second;
     try {
-        return &(cache_[key] = backend_texture(load_image(p), true));
+        Image img = load_image(p);
+        // The hillside forest is a keyed 3DS material, not an Agac sprite.
+        if (to_lower_ascii(p.filename().string()) == "orman.bmp") key_bottom_left(img);
+        return &(cache_[key] = backend_texture(img, true));
     } catch (const std::exception& e) {
         log_warn("{}", e.what());
         return &(cache_[key] = white_);

@@ -109,6 +109,7 @@ bool App::init() {
         if (!r_) return false;
     }
     if (r_->ray_tracing_supported()) r_->set_ray_tracing(opt_.rayTracing);
+    if (!opt_.artDir.empty()) r_->set_art_dir(opt_.artDir);
     r_->set_enhanced(opt_.enhanced);
     r_->set_ultra(opt_.ultra);
     if (opt_.frameGen && opt_.fsr < 0) opt_.fsr = 1;
@@ -118,7 +119,7 @@ bool App::init() {
         if (r_->frame_generation_supported()) r_->set_frame_generation(true);
         else log_warn("FSR 3.1.4 frame generation unsupported here");
     }
-    if (!text_.init(*r_)) return false;
+    if (!text_.init(*r_, !opt_.artDir.empty())) return false;
     static const char* fsrNames[] = {"native AA", "quality", "balanced", "performance", "ultra performance"};
     log_info("renderer {} on {}{}{}{}", r_->name(), r_->device(), r_->ray_tracing() ? " (ray-traced shadows)" : "",
              r_->upscaler() >= 0 ? std::string(", FSR 3.1.4 ") + fsrNames[r_->upscaler()] : std::string(),
@@ -445,8 +446,8 @@ void App::run_script(double) {
     auto view_shot = [&](glm::vec3 eye, glm::vec3 at, const std::string& name) {
         frame(0);
         scene_->look_at(eye, at);
-        r_->set_viewport(0, vy_, w_, vh_);
-        scene_->draw(*sim_, w_, vh_, std::nullopt);
+        r_->set_viewport(0, 0, w_, h_);
+        scene_->draw(*sim_, w_, h_, std::nullopt);
         r_->set_viewport(vx_, vy_, vw_, vh_);
         screenshot(name);
     };
@@ -456,7 +457,7 @@ void App::run_script(double) {
         if (c == "report") return reportVisible_;
         if (c == "panel") return panel_.open;
         if (c == "menuq") return panel_.open && panel_.kind == Panel::Menu;
-        if (c == "quizpassed") return licenceThisRun_;
+        if (c == "quizpassed") return profile_ && profile_->licence();
         if (c.starts_with("score>=")) return sim_ && sim_->rules().score() >= std::stoi(c.substr(7));
         if (c.starts_with("unlocked>=")) return profile_ && profile_->unlocked() >= std::stoi(c.substr(10));
         if (c.starts_with("map=")) return mapIndex_ == std::stoi(c.substr(4));
@@ -543,7 +544,6 @@ void App::run_script(double) {
                 if (!done) throw std::runtime_error("no panel line with tag " + arg(0));
                 waitUntil_ = clock_ + 0.2;
             } else if (s.cmd == "loadmap") {  // test-only: like the original's Demo keys 1..5
-                licenceThisRun_ = true;
                 start_map(std::stoi(arg(0)));
             } else if (s.cmd == "peds") {
                 int n = 0;

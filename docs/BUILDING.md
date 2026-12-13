@@ -70,7 +70,7 @@ scripts/package_release.sh            # version from CMakeLists.txt; output in d
   ```
 
   **MinGW GCC 16.2.0:** its libstdc++ wide-path file opener rejects the `x` mode used by
-  `std::ios::noreplace`. The v0.3.0 Windows packages use a private static libstdc++ built with
+  `std::ios::noreplace`. The v0.3.0 and v0.3.1 Windows packages use a private static libstdc++ built with
   [this patch](../cmake/gcc-16.2.0-mingw-noreplace.patch) applied to the GCC 16.2.0 source tree.
   Apply it with `patch -p1` before building the runtime, not to the game. Put that library's
   directory first in the link search path. Verify `--save-tuning new.json` creates the file

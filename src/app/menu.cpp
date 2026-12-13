@@ -51,6 +51,7 @@ const Texture* App::image(const std::string& winPath, bool key) {
     if (auto p = fs_->find(winPath)) {
         try {
             Image img = load_image(*p);
+            if (auto hd = r_->art_texture(winPath, img.w, img.h)) return glyphs_[id] = hd;
             if (key) key_bottom_left(img);
             t = r_->texture_image(id, img);
         } catch (const std::exception& e) {
@@ -74,6 +75,7 @@ const Texture* App::glyph(const std::string& obj, int index, int count) {
                 Image img;
                 img.w = full.w / count;
                 img.h = full.h;
+                if (auto hd = r_->art_texture(std::format("glyphs/{}-{}", obj, index), img.w, img.h)) return glyphs_[id] = hd;
                 img.rgba.resize(static_cast<std::size_t>(img.w) * img.h * 4);
                 for (int y = 0; y < img.h; ++y)
                     std::copy_n(full.rgba.data() + (static_cast<std::size_t>(y) * full.w + static_cast<std::size_t>(index * img.w)) * 4,
@@ -91,6 +93,7 @@ const Texture* App::glyph(const std::string& obj, int index, int count) {
 void App::menu_load() {
     // 0x4e7a50 lowercases both keys: Kurulum2 ships "demo=true".
     demo_ = to_lower_ascii(cfg_.text("Demo")) == "true" || cfg_.number("Demo").value_or(0) != 0;
+    skyline_ = r_->art_texture("maps/skyline", 1536, 200);
     selected_ = profiles_.empty() ? -1 : 0;
     formMsg_ = exe_->ansi_or(0x517a70, "Lütfen formu doldurun...");
     screen_ = Screen::Title;
@@ -191,12 +194,12 @@ void App::quiz_click(int line) {
     if (!quiz_ || !profile_ || quiz_->state() != LicenceQuiz::State::Asking) return;
     profile_->set_score(profile_->score() + quiz_->answer(line));
     if (quiz_->state() == LicenceQuiz::State::Passed) {
-        licenceThisRun_ = true;
         profile_->set_licence(true);
+        save_profile();
         log_info("licence quiz passed ({} correct)", quiz_->correct());
         start_movie("Video\\cancan.avi", true);  // plays in paVid (0x515e60 tail); Indeo 4.1 via FFmpeg
     } else if (quiz_->state() == LicenceQuiz::State::Failed) {
-        licenceThisRun_ = false;
+        licenceBypass_ = false;
         profile_->set_score(0);
         quiz_->restart_round();  // keep the last question; the first click after OK must count
         message_box(exe_->pchar_or(0x517380, "Oyuna baslamak icin gerekli sürücü belgesini alamadiniz. Lutfen tekrar deneyin."),
@@ -205,7 +208,7 @@ void App::quiz_click(int line) {
 }
 
 void App::try_start_map(int map) {
-    if (!licenceThisRun_) {
+    if (!licenceBypass_ && (!profile_ || !profile_->licence())) {
         message_box(exe_->ansi_or(0x517eac, "Oyunu oynayabilmek için önce \"Sürücü Belgesi\" düğmesine basarak 10 sorudan ") +
                         std::to_string(needCorrect_) + exe_->ansi_or(0x517f00, " tanesini doğru yanıtlamalısın."),
                     exe_->pchar_or(0x517f20, "Uyarı"));
@@ -287,7 +290,7 @@ void App::menu_key(SDL_Keycode k) {
             break;
         case Screen::Main:
         case Screen::MapSelect:
-            if (demo_ && k == SDLK_P && (SDL_GetModState() & SDL_KMOD_CTRL)) licenceThisRun_ = true;
+            if (demo_ && k == SDLK_P && (SDL_GetModState() & SDL_KMOD_CTRL)) licenceBypass_ = true;
             if (k == SDLK_ESCAPE) goto_screen(Screen::Main);
             break;
         default: break;
@@ -400,7 +403,7 @@ void App::menu_click(glm::vec2 p, bool) {
             } else if (hit("SpeedButton12")) {  // Başa Dön (0x5173d0)
                 quiz_.reset();
                 profile_.reset();
-                licenceThisRun_ = false;
+                licenceBypass_ = false;
                 std::fill(std::begin(perMap_), std::end(perMap_), 0);
                 music_.reset();
                 if (movie_.active) stop_movie();
@@ -423,23 +426,12 @@ void App::menu_click(glm::vec2 p, bool) {
 
 // ---------------------------------------------------------------- drawing
 
-void App::menu_draw() {
-    using F = TextRenderer::Font;
-    r_->begin_frame(vw_, vh_, {1, 1, 1});
-    r_->begin_2d(1024, 768);
-    // Timer1 (0x515e60): drawing twice at the same time must not move the cars or restart music.
-    const int tick = introTime_ < 0 || screen_ == Screen::Loading ? introTick_ : static_cast<int>((clock_ - introTime_) / 0.015);
-    if (screen_ == Screen::Help && tick >= 70) {
-        play_music("sesler\\trafik_ses2.mp3");
-        goto_screen(profile_ ? Screen::Main : Screen::DriverList);
-    }
-    const bool high = screen_ == Screen::Main || screen_ == Screen::MapSelect;
-    const float hy = high ? -210.0f : -35.0f;
+void App::draw_street(int tick, float hy) {
     const char* lamp = tick >= 50 ? "maps\\lambayesil.bmp" : tick >= 20 ? "maps\\lambasari.bmp" : "maps\\lambakirmizi.bmp";
     if (const Texture* t = image("maps\\sehir01C.jpg")) r_->quad(92, hy, 840, 500, t);
     if (const Texture* t = image(lamp, true)) r_->quad(488, hy + 39, 71, 188, t);
     // 0x515929: twelve cars in each direction; the second set is mirrored.
-    if (tick > 90 && screen_ != Screen::Loading) {
+    if (tick > 90) {
         const auto speed = [&] { return std::uniform_int_distribution<int>(5, 14)(rng_); };
         const auto rightEdge = [&] { return static_cast<float>(std::uniform_int_distribution<int>(840, 1339)(rng_)); };
         if (deco_.empty()) {
@@ -467,17 +459,66 @@ void App::menu_draw() {
                 }
             }
         }
+        // Expand only the drawing coordinates, never the timer or random sequence.
+        if (skyline_) {
+            r_->set_viewport(0, vy_, w_, vh_);
+            r_->begin_2d(w_, vh_);
+        }
+        const float scale = skyline_ ? vh_ / 768.f : 1.f;
         for (std::size_t i = 0; i < 24; ++i) {
             const auto& d = deco_[i];
             if (d.x < -200 || d.x > 840) continue;
+            const float x = skyline_ ? (d.x + 200) * (w_ + 200 * scale) / 1040 - 200 * scale : 92 + d.x;
             if (const Texture* t = image(std::format("maps\\araba{:02}.bmp", d.img), true))
-                r_->quad(92 + d.x, hy + 490 - static_cast<float>(t->h), static_cast<float>(t->w), static_cast<float>(t->h), t,
+                r_->quad(x, (hy + 490 - t->h) * scale, t->w * scale, t->h * scale, t,
                          glm::vec4(1), d.dx > 0 ? glm::vec4(1, 0, 0, 1) : glm::vec4(0, 0, 1, 1));
+        }
+        if (skyline_) {
+            r_->set_viewport(vx_, vy_, vw_, vh_);
+            r_->begin_2d(1024, 768);
         }
     }
     introTick_ = tick;
-    r_->quad(0, 0, 92, 768, nullptr, glm::vec4(1));  // street ends at the picture edges
-    r_->quad(932, 0, 92, 768, nullptr, glm::vec4(1));
+    if (!skyline_) {
+        r_->quad(0, 0, 92, 768, nullptr, glm::vec4(1));
+        r_->quad(932, 0, 92, 768, nullptr, glm::vec4(1));
+    }
+}
+
+void App::menu_draw() {
+    using F = TextRenderer::Font;
+    // Timer1 (0x515e60): drawing twice at the same time must not move the cars or restart music.
+    const int tick = introTime_ < 0 || screen_ == Screen::Loading ? introTick_ : static_cast<int>((clock_ - introTime_) / 0.015);
+    if (screen_ == Screen::Help && tick >= 70) {
+        play_music("sesler\\trafik_ses2.mp3");
+        goto_screen(profile_ ? Screen::Main : Screen::DriverList);
+    }
+    const bool high = screen_ == Screen::Main || screen_ == Screen::MapSelect;
+    const float hy = high ? -210.0f : -35.0f;
+    const bool loading = screen_ == Screen::Loading;
+    const MapData* m = loading && loadingMap_ >= 1 && loadingMap_ <= static_cast<int>(maps_.size())
+                           ? &maps_[static_cast<std::size_t>(loadingMap_ - 1)] : nullptr;
+    const Texture* preview = m ? image(m->loadingImage) : nullptr;
+    // Paint the full drawable first. Controls and hit testing keep the original safe area.
+    if (skyline_) {
+        r_->set_viewport(0, 0, w_, h_);
+        r_->begin_frame(w_, h_, {1, 1, 1});
+        r_->begin_2d(w_, h_);
+        if (loading && preview) {
+            const float s = std::max(float(w_) / preview->w, float(h_) / preview->h);
+            const float w = s * preview->w, h = s * preview->h;
+            r_->quad((w_ - w) / 2, (h_ - h) / 2, w, h, preview, {0.23f, 0.23f, 0.23f, 1});
+        } else {
+            const float span = float(w_) * 1024 / (vw_ * skyline_->w);
+            r_->quad(0, vy_ + (hy + 300) * vh_ / 768, w_, 200.f * vh_ / 768, skyline_, glm::vec4(1),
+                     {0.5f - span / 2, 0, 0.5f + span / 2, 1});
+        }
+        r_->set_viewport(vx_, vy_, vw_, vh_);
+    } else {
+        r_->begin_frame(vw_, vh_, {1, 1, 1});
+    }
+    r_->begin_2d(1024, 768);
+    if (!loading) draw_street(tick, hy);
 
     switch (screen_) {
         case Screen::Title: {
@@ -619,16 +660,18 @@ void App::menu_draw() {
         }
         default: break;
     }
-    if (const Texture* t = glyph("SpeedButton2")) r_->quad(975, 718, 41, 41, t);
+    if (!loading)
+        if (const Texture* t = glyph("SpeedButton2")) r_->quad(975, 718, 41, 41, t);
     if (screen_ == Screen::Playlist) playlist_draw();
     if (screen_ == Screen::Loading) {
         // TFrameYukleniyor: black frame, title, map picture, map info.
-        const MapData* m = loadingMap_ >= 1 && loadingMap_ <= static_cast<int>(maps_.size()) ? &maps_[static_cast<std::size_t>(loadingMap_ - 1)] : nullptr;
-        r_->quad(0, 0, 1024, 768, nullptr, {0, 0, 0, 1});
+        if (!skyline_ || !preview) r_->quad(0, 0, 1024, 768, nullptr, {0, 0, 0, 1});
         const glm::vec2 f{(1024 - 443) / 2.0f, (768 - 277) / 2.0f};
         text_.draw(exe_->ansi_or(exe_va::kLoaderTitle, "Harita Yükleniyor"), 512, f.y + 10, F::Huge, {1, 1, 1, 1}, 2);
-        if (m)
-            if (const Texture* t = image(m->loadingImage)) r_->quad(f.x, f.y + 57, 443, 150, t);
+        if (preview) {
+            const float w = skyline_ ? 150.f * preview->w / preview->h : 443.f;
+            r_->quad(512 - w / 2, f.y + 57, w, 150, preview);
+        }
         static const std::uint32_t kTitles[] = {0x52d300, 0x528ca0, 0x50671c, 0x521014, 0x52a66c};
         const int s = static_cast<int>(timeLimit_);
         const std::string title = (loadingMap_ >= 1 && loadingMap_ <= 5 ? exe_->ansi_or(kTitles[loadingMap_ - 1], "") : std::string()) +

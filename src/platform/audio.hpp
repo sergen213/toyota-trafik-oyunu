@@ -46,6 +46,7 @@ public:
     void set_master(float g);
 
 private:
+    SDL_AudioStream* queue_clip(const Clip& clip, float gain);
     SDL_AudioDeviceID dev_ = 0;
     std::unordered_map<std::string, Clip> clips_;
     std::vector<SDL_AudioStream*> oneshots_;

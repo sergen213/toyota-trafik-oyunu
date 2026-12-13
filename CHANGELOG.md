@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1 — 2026-12-13
+
+- Drivers keep their Sürücü Belgesi after passing, even if they quit before starting a map.
+- Restored Cancan’s intro and spoken instructions, along with one-shot effects such as horns and crashes.
+- Nearby city traffic no longer disappears just because you cross a junction.
+- Fixed black backgrounds on hillside trees, mirrored road signs and duplicate-looking ray-traced car shadows.
+- Traffic lights now sit inside their housings, with two lamps at pedestrian crossings and three for drivers.
+- Added optional local 4× artwork packs (`--art`), sharper text and panoramic menu support. No game artwork is included.
+
 ## 0.3.0 — 2026-12-13
 
 - Jolt driving, a fixed gameplay clock, smooth high-refresh camera and wheel motion, and widescreen views.

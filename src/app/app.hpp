@@ -40,6 +40,7 @@ struct Options {
     VehicleTuning tuning;
     std::filesystem::path gameDir;  // original install (contains TrafikOyunu.exe)
     std::filesystem::path dataDir;  // this project's data/ (maps.json)
+    std::filesystem::path artDir;   // optional local 4x artwork
     std::filesystem::path saveDir;  // where UserData.dat is kept (default: XDG data home)
     std::filesystem::path script;   // automated input script (testing), see docs/TESTING.md
     std::filesystem::path shotDir;  // screenshots written here by the script
@@ -82,6 +83,7 @@ private:
     // ---- menu (menu.cpp); logical canvas 1024x768
     void menu_load();
     void menu_draw();
+    void draw_street(int tick, float hy);
     void menu_click(glm::vec2 p, bool right);
     void menu_key(SDL_Keycode k);
     void menu_text(const char* utf8);
@@ -183,13 +185,14 @@ private:
     TextRenderer text_;
     Audio audio_;
     std::map<std::string, const Texture*> glyphs_;
+    const Texture* skyline_ = nullptr;
 
     // ---- profiles
     std::filesystem::path userDataPath_;
     std::vector<Profile> profiles_;
     std::optional<Profile> profile_;
     int needCorrect_ = 8;
-    bool licenceThisRun_ = false;
+    bool licenceBypass_ = false;
     bool demo_ = false;
     int perMap_[5] = {};
     void save_profile();

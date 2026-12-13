@@ -14,7 +14,7 @@ namespace tto {
 // "MS Sans Serif"/"Verdana" for menus; fontconfig picks the closest system font.
 class TextRenderer {
 public:
-    bool init(Renderer& r);
+    bool init(Renderer& r, bool highResolution);
     void shutdown();
     enum class Font { Hud, Ui, UiBold, Big, Huge, Medium };
     // Draw at pixel position; align: 0 left, 1 right (x is right edge), 2 centre.
@@ -36,6 +36,7 @@ private:
     const Texture* get(const std::string& s, Font f);
     Renderer* r_ = nullptr;
     TTF_Font* fonts_[6] = {};
+    TTF_Font* highRes_[6] = {};
     std::unordered_map<std::string, Entry> cache_;
 };
 

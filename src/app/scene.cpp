@@ -78,7 +78,7 @@ Mesh plate_mesh() {
     MeshObject o;
     MeshGroup g{0, {}};
     const glm::vec3 q[4] = {{-0.5f, -0.5f, 0}, {0.5f, -0.5f, 0}, {0.5f, 0.5f, 0}, {-0.5f, 0.5f, 0}};
-    const float uv[4][2] = {{1, 0}, {0, 0}, {0, 1}, {1, 1}};  // seen from +Z: image upright, not mirrored
+    const float uv[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
     for (int i : {0, 1, 2, 0, 2, 3}) {
         g.indices.push_back(static_cast<std::uint32_t>(o.positions.size()));
         o.positions.push_back({q[i].x, q[i].y, q[i].z});
@@ -115,7 +115,10 @@ Scene::Scene(Renderer& r, const GameFs& fs, const VddNode& cfg)
     litterBox_ = r_.upload(box_mesh("", {0.35f, 0.3f, 0.2f}), glm::mat4(1), none);
     arrow_ = r_.upload(box_mesh("", {1, 0, 0}), glm::mat4(1), none);
     beacon_ = r_.upload(box_mesh("", {1, 1, 1}), glm::mat4(1), none);
-    lamp_ = load_mesh("Bolumler\\Diger\\lamba.3ds", glm::mat4(1), {"Bolumler\\Diger"});
+    // Lamba.3DS is a flat lens exported at z=20, not at its local origin.
+    const auto lens = read_mesh("Bolumler\\Diger\\lamba.3ds", nullptr);
+    const auto lensScale = glm::scale(glm::mat4(1), glm::vec3(0.022f));
+    lamp_ = r_.upload(lens, glm::translate(lensScale, {0, 0, -20}), none);
     static const char* faces[6] = {"dogu", "bati", "ust", "alt", "guney", "kuzey"};
     for (int i = 0; i < 6; ++i)
         if (auto p = fs_.find(std::string("Bolumler\\Diger\\GokYuzu\\") + faces[i] + ".jpg")) sky_[static_cast<std::size_t>(i)] = r_.texture(*p);
@@ -163,9 +166,10 @@ Mesh Scene::read_mesh(const std::string& winPath0, std::vector<std::string>* dir
     return load_3ds(read_file(path));
 }
 
-GpuMesh Scene::load_mesh(const std::string& winPath, const glm::mat4& bake, const std::vector<std::string>& dirs) {
+GpuMesh Scene::load_mesh(const std::string& winPath, const glm::mat4& bake, const std::vector<std::string>& dirs, bool scenery) {
     auto dirsAll = dirs;
     const Mesh mesh = read_mesh(winPath, &dirsAll);
+    if (scenery) fit_signals(mesh, bake);
     return r_.upload(mesh, bake, [&](const std::string& t) { return resolve(t, dirsAll); });
 }
 
@@ -198,8 +202,11 @@ void Scene::load_collision(Physics& physics) {
 void Scene::load_trees(std::mt19937 rng) {
     std::array<const Texture*, 4> textures{};
     for (std::size_t i = 0; i < textures.size(); ++i) {
-        const auto path = fs_.find("Bolumler\\Diger\\Agac" + std::to_string(i + 1) + ".bmp");
+        const auto name = "Bolumler\\Diger\\Agac" + std::to_string(i + 1) + ".bmp";
+        const auto path = fs_.find(name);
         if (!path) continue;
+        textures[i] = r_.art_texture(name, 256, 256);
+        if (textures[i]) continue;
         Image img = load_image(*path);
         key_bottom_left(img);
         textures[i] = r_.texture_image("tree:" + path->string(), img);
@@ -240,8 +247,43 @@ void Scene::load_trees(std::mt19937 rng) {
     }
 }
 
+// The map's control points differ from the actual faces by several centimetres.
+// Fit once before discarding the scenery vertices. Use the frontmost skin.
+void Scene::fit_signals(const Mesh& mesh, const glm::mat4& world) {
+    const int pole = mesh.material_index("DIREK");
+    if (pole < 0) return;
+    for (const auto& obj : mesh.objects) {
+        for (const auto& group : obj.groups) {
+            if (group.material != pole) continue;
+            auto point = [&](std::size_t i) {
+                return glm::vec3(world * glm::vec4(v(obj.positions[group.indices[i]]), 1));
+            };
+            for (std::size_t i = 0; i + 2 < group.indices.size(); i += 3) {
+                const auto a = point(i), b = point(i + 1), c = point(i + 2);
+                const auto lo = glm::min(a, glm::min(b, c)), hi = glm::max(a, glm::max(b, c));
+                const auto span = hi - lo;
+                const bool crossing = span.y < 0.75f;
+                if (std::abs(span.y - (crossing ? 0.629f : 0.902f)) > 0.01f ||
+                    std::abs(std::max(span.x, span.z) - (crossing ? 0.274f : 0.345f)) > 0.01f) continue;
+                const auto centre = (lo + hi) * 0.5f;
+                for (auto& signal : signals_) {
+                    const glm::vec3 forward = signal.face[2];
+                    if (signal.crossing != crossing || std::abs(glm::dot(span, forward)) > 0.01f) continue;
+                    const auto delta = centre - glm::vec3(signal.face[3]);
+                    if (glm::dot(delta, delta) > 0.1f * 0.1f || (signal.mounted && glm::dot(delta, forward) <= 0)) continue;
+                    signal.face[3] = glm::vec4(centre, 1);
+                    signal.mounted = true;
+                }
+            }
+        }
+    }
+}
+
 void Scene::load_map(const MapData& m, std::mt19937& rng) {
     map_ = &m;
+    signals_.reserve(m.lights.size());
+    for (const auto& light : m.lights)
+        signals_.push_back({basis(v(light.pos), v(light.facing)), light.dist == 8.f});
     std::vector<std::string> dirs;
     if (logo_) dirs.push_back("Bolumler\\maps\\Logo");
     dirs.insert(dirs.end(), {"Bolumler\\maps", "Bolumler\\Diger", m.sehirDir, "Bolumler\\Diger\\TIsaret", "Insanlar", "Arabalar"});
@@ -249,7 +291,7 @@ void Scene::load_map(const MapData& m, std::mt19937& rng) {
         if (me.relative || me.cls != "TGLFreeForm") continue;  // TGLOXStaMesh is collision only
         if (to_lower_ascii(me.file).find("dingding") != std::string::npos) continue;  // drawn by the level crossings
         try {
-            scenery_.push_back({load_mesh(me.file, map_transform(me), dirs), glm::mat4(1)});
+            scenery_.push_back({load_mesh(me.file, map_transform(me), dirs, true), glm::mat4(1)});
         } catch (const std::exception& e) {
             log_warn("scenery {}: {}", me.file, e.what());
         }
@@ -265,8 +307,12 @@ void Scene::load_map(const MapData& m, std::mt19937& rng) {
             log_warn("billboard: {}", e.what());
         }
         static const char* ads[] = {"Bolumler\\Diger\\01_02.jpg", "Bolumler\\Diger\\03_04.jpg"};
-        for (int i = 0; i < 2; ++i)
-            if (auto p = fs_.find(ads[i])) billboardTex_[static_cast<std::size_t>(i)] = r_.texture(*p);
+        for (std::size_t i = 0; i < billboardTex_.size(); ++i) {
+            if (auto p = fs_.find(ads[i])) {
+                billboardTex_[i] = r_.art_texture(ads[i], 512, 512);
+                if (!billboardTex_[i]) billboardTex_[i] = r_.texture(*p);
+            }
+        }
         for (const auto& [pos, facing] : m.billboards) {
             Billboard b;
             const glm::vec3 base = v(pos) - glm::vec3(0, 2.5f, 0);
@@ -552,8 +598,9 @@ glm::mat4 Scene::proj(int w, int h) const {
     const float focal = mode <= 3 ? 100.f : mode == 5 ? 105.f : 90.f;
     const float pixels = focal * 96.f / 25.4f;
     const float nearPlane = 2 * pixels / 800 * (mode == 3 ? 0.4f : 1.f);
-    return glm::perspective(2 * std::atan(150.f / pixels), static_cast<float>(w) / static_cast<float>(std::max(h, 1)),
-                            nearPlane, nearPlane + 1000.f);
+    const float aspect = static_cast<float>(std::max(w, 1)) / static_cast<float>(std::max(h, 1));
+    const float halfHeight = std::max(150.f, 200.f / aspect);
+    return glm::perspective(2 * std::atan(halfHeight / pixels), aspect, nearPlane, nearPlane + 1000.f);
 }
 
 void Scene::CarPose::capture(const Car& car) {
@@ -733,25 +780,35 @@ void Scene::draw(Sim& sim, int w, int h, std::optional<int> arrowSign, bool talk
             if (pos.z >= 0 || (std::abs(pos.x) - tree.size * 0.5f) * projection[0][0] > -pos.z ||
                 (std::abs(pos.y) - tree.size * 0.5f) * projection[1][1] > -pos.z) continue;
             glm::mat4 model(1);
-            model[0] = glm::vec4(-screen[0] * tree.size, 0);
+            model[0] = glm::vec4(screen[0] * tree.size, 0);
             model[1] = glm::vec4(screen[1] * tree.size, 0);
-            model[2] = glm::vec4(-screen[2], 0);
+            model[2] = glm::vec4(screen[2], 0);
             model[3] = glm::vec4(tree.center, 1);
             signPlate_.draws[0].tex = tree.texture;
             r_.draw(signPlate_, model, opts);
         }
     }
-    // Traffic lights: three lamba.3ds per head (0x53b3e0), lit = emissive colour.
     const auto& ls = sim.lights();
-    for (std::size_t i = 0; i < sim.map().lights.size(); ++i) {
-        const auto& L = sim.map().lights[i];
-        const glm::mat4 head = basis(v(L.pos), v(L.facing));
+    for (std::size_t i = 0; i < signals_.size(); ++i) {
+        const auto& signal = signals_[i];
+        const auto& head = signal.face;
+        if (!signal.mounted) {
+            // Some bridge and railway approaches have a signal but no housing in the tile.
+            const auto box = [&](glm::vec3 pos, glm::vec3 size) {
+                r_.draw(beacon_, glm::scale(glm::translate(head, pos), size), glm::vec3(0.04f, 0.10f, 0.04f), false, 1.f, true);
+            };
+            box({0, 0, -0.06f}, {0.34f, signal.crossing ? 0.63f : 0.90f, 0.12f});
+            const float x = signal.crossing ? 0.f : 2.82f;
+            const float height = head[3].y;
+            box({x, -height / 2, -0.12f}, {0.09f, height, 0.09f});
+            if (x > 0) box({x / 2, 0, -0.12f}, {x, 0.09f, 0.09f});
+        }
         const glm::vec3 onC[3] = {{1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
         const glm::vec3 offC[3] = {{0.1f, 0, 0}, {0.1f, 0.1f, 0}, {0, 0.1f, 0}};
         const bool on[3] = {ls[i].red, ls[i].yellow, ls[i].green};
-        const float y[3] = {0.28f, 0.0f, -0.28f};
-        for (int k = 0; k < 3; ++k) {
-            const glm::mat4 m = head * glm::translate(glm::mat4(1), {0, y[k], 0.05f}) * glm::scale(glm::mat4(1), glm::vec3(0.022f));
+        const float pitch = signal.crossing ? 0.14f : 0.28f;
+        for (int k = 0; k < 3; k += signal.crossing ? 2 : 1) {
+            const auto m = glm::translate(head, {0, (1 - k) * pitch, 0.006f});
             DrawOpts o;
             o.tint = on[k] ? onC[k] : offC[k];
             o.unlit = o.forceTint = true;
@@ -775,7 +832,9 @@ void Scene::draw(Sim& sim, int w, int h, std::optional<int> arrowSign, bool talk
         if (billboardFrame_.handle) r_.draw(billboardFrame_, b.frame, glm::vec3(0.6f));
         signPlate_.draws[0].tex = billboardTex_[static_cast<std::size_t>(b.tex)];
         DrawOpts o;
-        o.uv = {0, 0.5f - b.offset, 1, 0.5f};
+        // Unlike road signs, the scrolling ad is readable from either side.
+        const bool back = glm::dot(camPos_ - glm::vec3(b.panel[3]), glm::vec3(b.panel[2])) < 0;
+        o.uv = {back ? 1.f : 0.f, 0.5f - b.offset, back ? -1.f : 1.f, 0.5f};
         r_.draw(signPlate_, b.panel, o);
     }
     for (const auto& lt : sim.litter())

@@ -29,6 +29,7 @@ struct Car {
     int type = 0;  // 1..16
     std::unique_ptr<Vehicle> body;
     bool active = false, player = false;
+    bool nearPlayer = false;  // city traffic retention across road changes
     glm::vec3 color{1, 0, 0};
     // Road-graph state (TCisim): current road, travel from -> to.
     int road = -1, from = -1, to = -1;

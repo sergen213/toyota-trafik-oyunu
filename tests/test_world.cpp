@@ -82,6 +82,26 @@ TEST(World, CitySpawnerKeepsTrafficUnderTheLimit) {
     EXPECT_LE(n + 1, 11) << "EtkinArabaSayisi includes the player";
 }
 
+TEST(World, CityJunctionKeepsNearbyTrafficUntilItFallsBehind) {
+    auto map = maps()[1];
+    // Six metres past junction 17, the previous road 22->17 leaves the spawn list.
+    map.cars = {{2, 17, 12, 6, 60}, {0, 22, 17, 98, 40}, {1, 22, 17, 39, 40}};
+    Sim s = make(map);
+    s.set_camera_mode(5);
+    s.update(1.0 / 60, {});
+    ASSERT_TRUE(s.cars()[0].active) << "following 16 m behind";
+    EXPECT_FALSE(s.cars()[1].active) << "distant traffic still returns to the pool";
+
+    // At the same 75 m gap as the second car, the close follower has a release margin.
+    s.set_camera_mode(1);
+    s.player().body->place({1.5f, 0.72f, 43}, {0, 0, -1});
+    s.update(1.0 / 60, {});
+    EXPECT_TRUE(s.cars()[0].active);
+    s.player().body->place({1.5f, 0.72f, 18}, {0, 0, -1});
+    s.update(1.0 / 60, {});
+    EXPECT_FALSE(s.cars()[0].active);
+}
+
 TEST(World, PassingStationaryPlayerClearsTheLaneWithoutContact) {
     MapData road;
     road.index = 1;

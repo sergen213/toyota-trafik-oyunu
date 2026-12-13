@@ -57,7 +57,7 @@ vec4 trace_surface(vec3 P, vec3 D, float radius, vec3 L, vec3 amb, vec3 sun, boo
     return vec4(color * (amb + sun * direct), weight);
 }
 
-// Fixed cosine-weighted hemisphere directions keep the contact term stable without a temporal denoiser.
+// Fixed world directions project a separate silhouette per ray. Rotate the cosine samples per pixel instead.
 vec3 indirect(vec3 N, vec3 L, vec3 amb, vec3 sun, bool ultra) {
     float fade = 1.0 - smoothstep(16.0, ultra ? 70.0 : 38.0, vDist);
     if (fade <= 0.0) return amb;
@@ -65,9 +65,12 @@ vec3 indirect(vec3 N, vec3 L, vec3 amb, vec3 sun, bool ultra) {
     vec3 B = cross(N, T);
     vec3 sum = vec3(0.0);
     int count = ultra ? 4 : 2;
+    float rotation = eg_jitter(gl_FragCoord.xy);
+    float offset = eg_jitter(gl_FragCoord.yx);
     for (int i = 0; i < count; ++i) {
-        float angle = 6.2831853 * (float(i) + 0.125) / float(count);
-        vec3 D = 0.6 * N + 0.8 * (cos(angle) * T + sin(angle) * B);
+        float angle = 6.2831853 * (rotation + float(i) / float(count));
+        float r2 = (float(i) + offset) / float(count);  // equal-area strata on the projected disk
+        vec3 D = sqrt(1.0 - r2) * N + sqrt(r2) * (cos(angle) * T + sin(angle) * B);
         vec4 hit = trace_surface(vWorld + N * 0.015, D, ultra ? 3.0 : 1.6, L, amb, sun, ultra);
         sum += mix(amb, hit.rgb * 0.42, hit.a);
     }

@@ -36,6 +36,11 @@ vec3 eg_air(vec3 color, vec3 offset, vec3 L) {
     return color * T + scatter * (1.0 - T);
 }
 
+// Interleaved gradient noise, fixed across frames.
+float eg_jitter(vec2 frag) {
+    return fract(52.9829189 * fract(dot(frag, vec2(0.06711056, 0.00583715))));
+}
+
 // ---- volumetric clouds
 const float kCloudLo = 350.0, kCloudHi = 950.0;  // slab above the map (metres)
 
@@ -78,7 +83,7 @@ vec4 eg_clouds(vec3 eye, vec3 dir, vec3 toLight, vec3 amb, vec3 dif, vec3 horizo
     int kSteps = ultra ? 28 : 16;
     const float kSigma = 0.012;  // extinction per metre at density 1
     float ds = (s1 - s0) / float(kSteps);
-    float jitter = fract(52.9829189 * fract(dot(frag, vec2(0.06711056, 0.00583715))));
+    float jitter = eg_jitter(frag);
     float mu = dot(dir, toLight);
     float phase = 0.75 + 1.2 * pow(max(mu, 0.0), 8.0);  // isotropic + forward silver lining
     vec3 sun = vec3(1.0, 0.96, 0.9) * dif * 1.6;

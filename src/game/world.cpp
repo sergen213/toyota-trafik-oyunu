@@ -106,6 +106,7 @@ void Sim::update_view(float distance) {
 
 void Sim::spawner() {
     const Car& pl = player();
+    const auto playerPos = pl.body->position();
     const bool highway = map_.index == 5;
     int active = 0, count = 0;
     std::array<Car*, 16> pool;
@@ -113,10 +114,15 @@ void Sim::spawner() {
         if (c.active && !c.player && c.type != kPlayerType) {
             if (highway) {
                 const bool behind = pl.to < pl.from ? c.to > pl.to : c.to < pl.to;
-                if (behind && glm::length(flat(c.body->position() - pl.body->position())) > 300) deactivate(c);
+                if (behind && glm::length(flat(c.body->position() - playerPos)) > 300) deactivate(c);
             } else {
+                // A junction can drop the previous road while its cars are still beside us.
+                // Protect one short city block, with a wider release radius for cars already close.
+                const auto delta = flat(c.body->position() - playerPos);
+                const float radius = c.nearPlayer ? 90.f : 66.f;
+                c.nearPlayer = glm::dot(delta, delta) <= radius * radius;
                 const auto& v = view_[static_cast<std::size_t>(c.road)];
-                if (!v.visible && v.toward < 0) deactivate(c);
+                if (!c.nearPlayer && !v.visible && v.toward < 0) deactivate(c);
             }
         }
         if (c.active) ++active;
@@ -282,6 +288,7 @@ void Sim::take_over(int idx) {
     if (idx < 0 || idx >= static_cast<int>(cars_.size()) || idx == playerIdx_ || !cars_[static_cast<std::size_t>(idx)].active) return;
     Car& old = player();
     old.player = false;
+    old.nearPlayer = false;
     old.route.clear();
     old.cruise = static_cast<float>(std::uniform_int_distribution<int>(0, 64)(rng_) + 25);
     old.cmd = old.body->kmh();

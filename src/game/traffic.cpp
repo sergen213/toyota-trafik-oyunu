@@ -157,6 +157,7 @@ Sim::Sim(const MapData& map, const std::vector<CarParams>& carParams, const std:
 
 void Sim::activate(Car& c) {
     c.active = true;
+    c.nearPlayer = false;
     c.violation = 0;
     c.runsRed = c.parked = c.unloading = c.waitingLight = false;
     c.siren = false;

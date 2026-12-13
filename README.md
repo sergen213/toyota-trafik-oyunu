@@ -64,6 +64,8 @@ The game finds your copy on first start, or asks for one of:
 
 Setup media is imported once into the profile folder (`~/.local/share/toyota-trafik/game`, on Windows `%APPDATA%\toyota-trafik\game`). v2 (`Kurulum2`) is preferred when both versions are present. The choice is remembered. From a terminal, use `--game <folder>` or `--import <setup folder | .rar>`.
 
+Pass **Sürücü Belgesi** once per driver (8 correct answers out of 10). The game saves the licence immediately. Next time, select the same driver and choose **Araç Sürme** to drive on any unlocked map.
+
 ### Controls
 
 Controls follow the original: arrows drive, `f` brake, SPACE pause and question mode (click signs, offending cars or pedestrians), `c`/`v` signals, `h` horn, `k`/`l`/`o` camera, `m`/`n`/`z`/`x` radio, `j` joystick, `t`/`y` take over the car ahead / back to Afacan, F1–F4, ESC. F11 toggles fullscreen.
@@ -83,6 +85,15 @@ Jolt is the default. The comparison build also accepts `--physics=ode`. See [dri
 for current limitations. Use `--physics-hz 60|120|240` with Jolt.
 `--fps 0` uncaps real-time rendering; `--fps 144` limits it to 144 native frames/s. `--fixed-step` is for tests only.
 Choose `--graphics classic|enhanced|rt|ultra`. Ray tracing and frame generation require capable Vulkan hardware.
+
+Use `--art /path/to/pack` to load local 4× PNGs independently of the graphics preset.
+Mirror the original names (`maps/sehir01C.jpg.png`, `Bolumler/Diger/Agac1.bmp.png`),
+or use `glyphs/SpeedButton3-0.png` for a button and its zero-based state. Supply transparency
+in the PNG itself. Missing, unreadable or incorrectly sized images use the original artwork.
+Only menu images, button glyphs, trees and scrolling ads use the pack. No artwork is bundled.
+A repeating `maps/skyline.png` (6144×800) extends the city behind the title across the display.
+Keep the title’s side edges transparent where it meets the skyline. Controls stay centered at 4:3.
+With `--art`, the game renders menu and HUD text at 4× resolution without changing line breaks.
 
 Left Shift applies the handbrake. Remap gameplay keys with `--bind W=Up --bind S=Down`.
 For steering wheels, use `j` and select zero-based axes with `--steering-axis 0 --throttle-axis 1 --brake-axis 2`.

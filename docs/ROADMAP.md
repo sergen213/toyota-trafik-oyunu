@@ -21,6 +21,8 @@ music-list editor, joystick mode, billboards, water sound, wheels, Yaris driver 
 AI turn bias in the lane function. Renderer: Vulkan backend with ray-traced shadows, FSR 3.1.4 upscaling and frame
 generation; OpenGL kept as fallback.
 
+0.3.1 adds local 4× artwork support, persistent driver licences, restored narration, and fixes for nearby traffic, signals, signs, foliage and ray-traced shadows on Linux and Windows.
+
 ## Remaining gaps and guesses
 
 See [parity evidence](PARITY.md) for the Jolt calibration, automated coverage and release gates.

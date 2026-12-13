@@ -260,6 +260,11 @@ int App::self_test() {
         menu_text("İzmir");
         menu_click({462, 705}, false);
         require(screen_ == Screen::Main && profile_ && profile_->unlocked() == 1 && !profile_->licence(), "fresh driver not created");
+        menu_click({340, 360}, false);
+        menu_click({342, 540}, false);
+        require(screen_ == Screen::MapSelect && !modal_.empty(), "fresh driver bypassed the licence quiz");
+        menu_key(SDLK_RETURN);
+        menu_key(SDLK_ESCAPE);
         menu_click({227, 360}, false);
         for (int i = 0; i < 8; ++i) {
             require(quiz_ && quiz_->state() == LicenceQuiz::State::Asking, "licence quiz ended early");
@@ -267,11 +272,31 @@ int App::self_test() {
             require(rc.has_value(), "missing licence answer row");
             menu_click({rc->x + rc->z / 2, rc->y + rc->w / 2}, false);
         }
-        require(licenceThisRun_ && profile_->licence(), "licence not earned after eight correct answers");
+        require(profile_->licence(), "licence not earned after eight correct answers");
+        if (!opt_.mute) {
+            const int queued = movie_.audio ? movie_.audio->queued_bytes() : -1;
+            out.check("cancan_intro_audio", movie_.active && queued > 0, {{"queued_bytes", queued}});
+        }
         out.check("licence", profile_->score() == 80, {{"score", profile_->score()}, {"licence", profile_->licence()}});
+
+        // Leave before the first drive, then select the saved driver from disk.
+        const int driverId = profile_->id();
+        const auto* back = giris_.find("SpeedButton12");
+        require(back != nullptr, "missing Başa Dön button");
+        menu_click(panel1() + glm::vec2(back->num("Left") + 5, back->num("Top") + 5), false);
+        require(screen_ == Screen::Title && !profile_, "driver not released");
+        profiles_ = parse_profiles(read_file(userDataPath_));
+        menu_key(SDLK_RETURN);
+        menu_key(SDLK_RETURN);
+        draw(1.1);
+        require(screen_ == Screen::DriverList, "driver list did not reopen");
+        menu_key(SDLK_RETURN);
+        require(screen_ == Screen::Main && profile_ && profile_->id() == driverId && profile_->licence(), "saved licence not restored");
         menu_click({340, 360}, false);
         require(screen_ == Screen::MapSelect, "map chooser did not open");
         menu_click({342, 540}, false);
+        out.check("returning_driver", screen_ == Screen::Loading && profile_->score() == 80 && profile_->unlocked() == 1,
+                  {{"score", profile_->score()}, {"unlocked", profile_->unlocked()}});
 
         int total = 0;
         const bool logo = cfg_.number("Logo").value_or(1) != 0 && to_lower_ascii(cfg_.text("Logo")) != "false";

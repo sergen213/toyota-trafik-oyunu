@@ -23,6 +23,7 @@ void usage() {
         "  --game <dir>     installed game folder (contains TrafikOyunu.exe, HG.vdd, Data/)\n"
         "  --import <path>  import the game from the setup CD folder (Kurulum1/2) or its .rar into the profile folder\n"
         "  --data <dir>     project data dir with maps.json (default: next to the binary / install share)\n"
+        "  --art <dir>      use a local 4x PNG pack for menus, trees and billboards\n"
         "  --check          validate the game folder and exit (0 = ok, 2 = problems)\n"
         "  --save <dir>     profile directory (default: SDL pref path, e.g. ~/.local/share/toyota-trafik)\n"
         "  --fullscreen     start fullscreen (F11 toggles)\n"
@@ -230,6 +231,7 @@ int main(int argc, char** argv) try {
             o.gameDir = import_into_pref(next(), false);
             if (o.gameDir.empty()) return 2;
         } else if (a == "--data") o.dataDir = next();
+        else if (a == "--art") o.artDir = next();
         else if (a == "--save") o.saveDir = next();
         else if (a == "--script") o.script = next();
         else if (a == "--shots") o.shotDir = next();

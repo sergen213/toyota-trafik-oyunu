@@ -89,6 +89,18 @@ const Audio::Clip* Audio::load(const std::filesystem::path& p) {
     return c.pcm.empty() ? nullptr : &c;
 }
 
+SDL_AudioStream* Audio::queue_clip(const Clip& clip, float gain) {
+    // Binding supplies the output format. A failed first write leaves one-shots silent.
+    auto* s = SDL_CreateAudioStream(&clip.spec, nullptr);
+    if (!s || !SDL_BindAudioStream(dev_, s) || !SDL_SetAudioStreamGain(s, gain) ||
+        !SDL_PutAudioStreamData(s, clip.pcm.data(), static_cast<int>(clip.pcm.size()))) {
+        log_warn("audio playback: {}", SDL_GetError());
+        if (s) SDL_DestroyAudioStream(s);
+        return nullptr;
+    }
+    return s;
+}
+
 void Audio::play(const Clip* c, float gain) {
     if (!dev_ || !c) return;
     oneshots_.erase(std::remove_if(oneshots_.begin(), oneshots_.end(),
@@ -98,13 +110,10 @@ void Audio::play(const Clip* c, float gain) {
                                        return true;
                                    }),
                     oneshots_.end());
-    SDL_AudioStream* s = SDL_CreateAudioStream(&c->spec, nullptr);
-    if (!s) return;
-    SDL_SetAudioStreamGain(s, gain);
-    SDL_PutAudioStreamData(s, c->pcm.data(), static_cast<int>(c->pcm.size()));
-    SDL_FlushAudioStream(s);
-    SDL_BindAudioStream(dev_, s);
-    oneshots_.push_back(s);
+    if (auto* s = queue_clip(*c, gain)) {
+        SDL_FlushAudioStream(s);
+        oneshots_.push_back(s);
+    }
 }
 
 const Audio::Clip* Audio::from_pcm(const std::string& key, int rate, int channels, const std::vector<std::int16_t>& s16) {
@@ -124,12 +133,10 @@ std::unique_ptr<Audio::Voice> Audio::start(const Clip* c, float gain) {
 std::unique_ptr<Audio::Voice> Audio::loop(const Clip* c, float gain) {
     auto v = std::make_unique<Voice>();
     if (!dev_ || !c) return v;
-    v->s = SDL_CreateAudioStream(&c->spec, nullptr);
+    v->s = queue_clip(*c, gain);
+    if (!v->s) return v;
     v->clip = c;
     v->loop = true;
-    SDL_SetAudioStreamGain(v->s, gain);
-    SDL_PutAudioStreamData(v->s, c->pcm.data(), static_cast<int>(c->pcm.size()));
-    SDL_BindAudioStream(dev_, v->s);
     loops_.push_back(v.get());
     return v;
 }

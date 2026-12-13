@@ -71,7 +71,14 @@ private:
     };
     std::optional<std::filesystem::path> resolve(const std::string& tex, const std::vector<std::string>& dirs) const;
     Mesh read_mesh(const std::string& winPath, std::vector<std::string>* dirs);
-    GpuMesh load_mesh(const std::string& winPath, const glm::mat4& bake, const std::vector<std::string>& dirs);
+    GpuMesh load_mesh(const std::string& winPath, const glm::mat4& bake, const std::vector<std::string>& dirs, bool scenery = false);
+    struct Signal {
+        glm::mat4 face;
+        bool crossing;
+        bool mounted = false;
+    };
+    void fit_signals(const Mesh& mesh, const glm::mat4& world);
+    std::vector<Signal> signals_;
     void load_trees(std::mt19937 rng);
     struct Tree {
         glm::vec3 center;
