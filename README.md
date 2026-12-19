@@ -1,5 +1,7 @@
 # Cancan ile Toyota Trafik Oyunu — native Linux/Windows port
 
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/X4J02COYWB)
+
 A native reimplementation and preservation project for *Toyota Trafik Oyunu*, a 2006–07 Turkish traffic-education game for primary-school children.
 
 Native port maintained by [@sergen213](https://github.com/sergen213).
